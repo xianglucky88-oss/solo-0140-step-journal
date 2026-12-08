@@ -50,3 +50,13 @@
 - `LineageStore.materialize` 执行共享祖先物化。分支指针和后继内容保持一致。边界为损坏的祖先先拒绝重建。
 - `LineageStore.record` 执行并发检查点提交。仅一个写者推进分支。边界为陈旧写者收到 HeadChanged。
 - `LineageStore.resume` 执行差分链错误定位。失败可定位且早期祖先仍可恢复。边界为拒绝静默恢复损坏内容。
+
+## 标定批次连续交付与最小范数模型
+
+- `BatchSession(directory, job_id, feature_dimension)` 绑定作业身份和固定特征维数；`BatchAccumulator` 与 `BatchRecoveryPackage` 提供不依赖目录的内存/恢复包接口。
+- 批次号为从 1 开始的正整数且必须连续；每次 `confirm` 返回当前编号、`next_number`/`next_batch_number`、进度和带 SHA-256 的恢复包。末批通过 `final=True`（或 `end=True`/`last=True`）标明，结束前不提供系数模型。
+- `job_id` 或特征维数不符抛出 `BatchIdentityMismatch`；跳号抛出 `BatchGapError`；重复或重送已确认编号抛出 `BatchDuplicateError`；末批后再提交抛出 `BatchCompletedError`。所有拒绝均在更新持久状态前完成校验，原进度可继续。
+- 每份恢复包为 JSON 信封，包含高精度三角统计量 `X^T X`、`X^T y`、`y^T y`、行数、批次号、终态标志和校验和；在 65,536 行、32 特征边界内序列化字节数不得超过 64 KiB。恢复包可独立校验并重建累加器；同一目录中的最新状态通过锁、临时文件、原子替换和目录同步发布，重启后可按相同作业和维数续接。
+- 终态交付零截距模型：最小化 `||Xβ-y||²`，并在全部最小二乘最优解中选择 `||β||₂` 最小者，即 `X^+y`。求解使用标准库高精度十进制 Jacobi 特征分解和显式秩截止，支持精确秩亏，以及直到末批才由 `1e-6` 量级差异区分的近相关特征。
+- 改变批次边界或重启后，系数和均方误差与完整数据参考的绝对误差应不超过 `1e-8`。该能力是独立协议和文件格式，不改变 `TrainingRun` 动量训练、旧 `CheckpointStore` 检查点或 lineage 存储的行为。
+- 对应工作流为 `python3 -B -m scripts.verify batch`。

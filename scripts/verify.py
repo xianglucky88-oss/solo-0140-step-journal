@@ -200,9 +200,166 @@ def corrupt_delta():
         return {'bad_revision': incremental, 'intact_ancestor': initial}
 
 
+def batch_calibration():
+    import math
+    import random
+    from tempfile import TemporaryDirectory
+
+    from stepjournal import (
+        BatchAccumulator,
+        BatchCompletedError,
+        BatchDuplicateError,
+        BatchGapError,
+        BatchIdentityMismatch,
+        BatchSession,
+        fit_calibration,
+    )
+
+    # Exact rank deficiency with small binary-exact integer relations.
+    rank_d = 8
+    rank_n = 320
+    rnd = random.Random(20261208)
+    rank_true = [rnd.uniform(-2.0, 2.0) for _ in range(rank_d)]
+    rank_x, rank_y = [], []
+    for i in range(rank_n):
+        x = [float(rnd.randint(-4, 4)) for _ in range(rank_d)]
+        x[3] = x[0] + 2.0 * x[1]
+        x[7] = x[2]
+        rank_x.append(x)
+        rank_y.append(sum(rank_true[j] * x[j] for j in range(rank_d)))
+
+    rank_ref = fit_calibration(rank_x, rank_y, feature_dimension=rank_d)
+    rank_bounds = [(0, 97), (97, 211), (211, rank_n)]
+    max_package = 0
+    with TemporaryDirectory() as directory:
+        session = BatchSession(directory, 'calibration-rank', rank_d)
+        rank_receipt = None
+        for number, (start, end) in enumerate(rank_bounds, 1):
+            # Reopen the durable job after every confirmation.
+            session = BatchSession(directory, 'calibration-rank', rank_d)
+            rank_receipt = session.confirm(
+                number, rank_x[start:end], rank_y[start:end], final=(end == rank_n)
+            )
+            max_package = max(max_package, len(rank_receipt.checkpoint))
+            restored = BatchAccumulator.from_package(rank_receipt.checkpoint)
+            assert restored.progress.confirmed_batches == number
+            assert len(rank_receipt.checkpoint) <= 65536
+        assert rank_receipt.completed
+        rank_model = rank_receipt.model
+        assert rank_model.rank == rank_ref.rank == 6
+        assert max(abs(a - b) for a, b in zip(rank_model.coefficients, rank_ref.coefficients)) <= 1e-12
+        assert abs(rank_model.mse - rank_ref.mse) <= 1e-18
+        beta = rank_model.coefficients
+        assert abs(beta[3] - beta[0] - 2.0 * beta[1]) < 1e-9
+        assert abs(beta[7] - beta[2]) < 1e-9
+        rank_rmse = math.sqrt(sum(
+            (sum(beta[j] * x[j] for j in range(rank_d)) - y) ** 2
+            for x, y in zip(rank_x, rank_y)
+        ) / rank_n)
+        assert rank_rmse < 1e-9
+
+        # Near-collinear features whose 1e-6 distinction appears only in the
+        # final batch.  Use a different partition than the reference call.
+        d = 32
+        n = 1200
+        near_rnd = random.Random(987654321)
+        true = [near_rnd.uniform(-1.5, 1.5) for _ in range(d)]
+        x_rows, y_rows = [], []
+        for i in range(n):
+            x = [near_rnd.gauss(0.0, 1.0) for _ in range(d)]
+            x[1] = x[0]
+            if i == n - 1:
+                x[1] += 1e-6
+            x_rows.append(x)
+            y_rows.append(sum(true[j] * x[j] for j in range(d)))
+        reference = fit_calibration(x_rows, y_rows, feature_dimension=d)
+
+        near_bounds = [(0, 300), (300, 600), (600, 900), (900, n)]
+        session = BatchSession(directory, 'calibration-near', d)
+        final_receipt = None
+        for number, (start, end) in enumerate(near_bounds, 1):
+            final_receipt = session.confirm(
+                number, x_rows[start:end], y_rows[start:end], final=(end == n)
+            )
+            max_package = max(max_package, len(final_receipt.checkpoint))
+        near_model = final_receipt.model
+        coefficient_error = max(
+            abs(a - b) for a, b in zip(near_model.coefficients, reference.coefficients)
+        )
+        mse_error = abs(near_model.mse - reference.mse)
+        assert near_model.rank == d == reference.rank
+        assert coefficient_error <= 1e-10
+        assert mse_error <= 1e-18
+        assert max_package <= 65536
+
+        # A second, differently grouped delivery through stateless packages.
+        package_state = BatchAccumulator('calibration-near-package', d)
+        alternate_bounds = [(0, 1), (1, 37), (37, 101), (101, 512), (512, 1200)]
+        alternate_model = None
+        for number, (start, end) in enumerate(alternate_bounds, 1):
+            receipt = package_state.confirm(
+                number, x_rows[start:end], y_rows[start:end], final=(end == n)
+            )
+            package_state = receipt.checkpoint.restore()
+            alternate_model = receipt.model
+        alternate_error = max(
+            abs(a - b) for a, b in zip(alternate_model.coefficients, reference.coefficients)
+        )
+        assert alternate_error <= 1e-10
+
+        # Protocol failures must leave the accepted progress untouched.
+        protocol = BatchSession(directory, 'calibration-protocol', 4)
+        protocol_rnd = random.Random(424242)
+        tiny_x = [[protocol_rnd.uniform(-1.0, 1.0) for _ in range(4)] for _ in range(20)]
+        tiny_y = [sum((j + 1) * row[j] for j in range(4)) for row in tiny_x]
+        rejected = []
+        for operation, expected in (
+            (lambda: protocol.confirm(2, tiny_x[:2], tiny_y[:2]), BatchGapError),
+            (lambda: protocol.confirm(1, tiny_x[:2], tiny_y[:2]), None),
+            (lambda: protocol.confirm(1, tiny_x[2:4], tiny_y[2:4]), BatchDuplicateError),
+            (lambda: protocol.confirm(2, tiny_x[2:4], tiny_y[2:4], job_id='wrong-job'), BatchIdentityMismatch),
+            (lambda: protocol.confirm(2, tiny_x[2:4], tiny_y[2:4], feature_dimension=3), BatchIdentityMismatch),
+        ):
+            try:
+                operation()
+            except Exception as exc:  # noqa: BLE001 - workflow records the class
+                if expected is not None:
+                    assert isinstance(exc, expected), (type(exc), expected)
+                rejected.append(type(exc).__name__)
+            else:
+                if expected is not None:
+                    raise AssertionError(f'expected {expected.__name__}')
+        assert protocol.next_number == 2
+        receipt = protocol.confirm(2, tiny_x[2:6], tiny_y[2:6], final=True)
+        assert receipt.completed and receipt.model.rank == 4
+        try:
+            protocol.confirm(3, tiny_x[6:8], tiny_y[6:8])
+        except BatchCompletedError:
+            rejected.append('BatchCompletedError')
+        else:
+            raise AssertionError('post-final batch was accepted')
+
+    return {
+        'rank_deficient_rank': rank_model.rank,
+        'near_correlated_rank': near_model.rank,
+        'maximum_recovery_package_bytes': max_package,
+        'package_limit_bytes': 65536,
+        'restarted_batches': len(rank_bounds),
+        'coefficient_abs_error_vs_full_reference': coefficient_error,
+        'mse_abs_error_vs_full_reference': mse_error,
+        'alternate_partition_coefficient_error': alternate_error,
+        'rank_nullspace_max_error': max(
+            abs(beta[3] - beta[0] - 2.0 * beta[1]), abs(beta[7] - beta[2])
+        ),
+        'rank_rmse': rank_rmse,
+        'rejected_operations': rejected,
+        'terminal_mse': near_model.mse,
+    }
+
+
 WORKFLOWS = {'update': update, 'resume': resume, 'recover': recover, 'retain': retain, 'trace': trace}
 WORKFLOWS.update(chain=checkpoint_chain, fork=independent_branch, compact=compact_checkpoint,
-                 competing=competing_writers, checksum=corrupt_delta)
+                 competing=competing_writers, checksum=corrupt_delta, batch=batch_calibration)
 
 
 if __name__ == '__main__':

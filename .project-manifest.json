@@ -79,6 +79,13 @@
         "stepjournal/lineage_read.py",
         "stepjournal/snapshots_delta.py"
       ]
+    },
+    {
+      "id": "batch-calibration",
+      "responsibility": "按作业和固定特征维数连续确认标定批次，生成可独立恢复的小包，并求解零截距最小范数最小二乘模型",
+      "paths": [
+        "stepjournal/batch_calibration.py"
+      ]
     }
   ],
   "workflows": [
@@ -255,6 +262,25 @@
       "success": "失败可定位且早期祖先仍可恢复",
       "failure": "拒绝静默恢复损坏内容",
       "verification": "python3 -B -m scripts.verify checksum"
+    },
+    {
+      "id": "batch",
+      "name": "标定批次连续确认与最小范数恢复",
+      "entry": "BatchSession.confirm",
+      "module_ids": [
+        "batch-calibration",
+        "verification",
+        "persistence"
+      ],
+      "steps": [
+        "按作业和固定特征维数从 1 起连续确认批次，末批标记结束",
+        "每次确认返回下一编号和不超过 64 KiB 的独立恢复包",
+        "拒绝身份不符、跳批和重送，且已接受进度不受影响",
+        "结束后交付零截距、平方误差最小且系数欧氏长度最小的模型"
+      ],
+      "success": "重启或改变分批方式后，系数与 MSE 相对完整数据参考误差不超过 1e-8，并支持精确秩亏和末批百万分之一近相关区分",
+      "failure": "身份不符、跳批、重送、结束后继续提交或恢复包损坏均明确拒绝",
+      "verification": "python3 -B -m scripts.verify batch"
     }
   ],
   "complexity": {
