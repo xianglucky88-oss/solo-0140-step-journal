@@ -79,6 +79,18 @@
         "stepjournal/lineage_read.py",
         "stepjournal/snapshots_delta.py"
       ]
+    },
+    {
+      "id": "weighting",
+      "responsibility": "工况工单、风险分配与带权动量提交",
+      "paths": [
+        "stepjournal/work_order.py",
+        "stepjournal/allocation.py",
+        "stepjournal/weighted_state.py",
+        "stepjournal/weighted_update.py",
+        "stepjournal/weighted_codec.py",
+        "stepjournal/weighted_engine.py"
+      ]
     }
   ],
   "workflows": [
@@ -255,6 +267,40 @@
       "success": "失败可定位且早期祖先仍可恢复",
       "failure": "拒绝静默恢复损坏内容",
       "verification": "python3 -B -m scripts.verify checksum"
+    },
+    {
+      "id": "weighted",
+      "name": "带工况权重的动量提交",
+      "entry": "WeightedTrainingRun.advance",
+      "module_ids": [
+        "weighting",
+        "training",
+        "sampling",
+        "runtime",
+        "persistence"
+      ],
+      "steps": [
+        "以更新前模型分工况风险在预算内分配整数权重",
+        "以同一分配完成并解释动量提交，按在场工况平均贡献及权重总量归一"
+      ],
+      "success": "逐次提交可核对计数、分配、损失、参数和动量，未完成窗口可续跑",
+      "failure": "样本工况或工单变化时拒绝恢复",
+      "verification": "python3 -B -m scripts.verify weighted"
+    },
+    {
+      "id": "allocation",
+      "name": "风险驱动的工况权重分配",
+      "entry": "allocation.allocate",
+      "module_ids": [
+        "weighting"
+      ],
+      "steps": [
+        "以初始或上次提交的分配为起点，在预算内取加权风险最大的合法分配",
+        "预算按从源工况移出的总量计一次"
+      ],
+      "success": "整数权重总计一万且不越上下限",
+      "failure": "并列先取转移总量最小者，再按工单优先次序给较高权重",
+      "verification": "python3 -B -m scripts.verify allocation"
     }
   ],
   "complexity": {
@@ -268,7 +314,9 @@
       "从历史检查点分叉",
       "共享祖先物化",
       "并发检查点提交",
-      "差分链错误定位"
+      "差分链错误定位",
+      "带工况权重的动量提交",
+      "风险驱动的工况权重分配"
     ]
   }
 }

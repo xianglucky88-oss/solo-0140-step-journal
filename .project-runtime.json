@@ -47,6 +47,14 @@
     {
       "workflow_id": "checksum",
       "command": "python3 -B -m scripts.verify checksum"
+    },
+    {
+      "workflow_id": "weighted",
+      "command": "python3 -B -m scripts.verify weighted"
+    },
+    {
+      "workflow_id": "allocation",
+      "command": "python3 -B -m scripts.verify allocation"
     }
   ]
 }

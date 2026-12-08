@@ -10,3 +10,7 @@ def data_identity(dataset):
 
 def config_identity(config):
     return sha256(encode(asdict(config))).hexdigest()
+
+
+def work_order_identity(order):
+    return sha256(encode(asdict(order))).hexdigest()

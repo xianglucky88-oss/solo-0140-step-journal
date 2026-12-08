@@ -46,8 +46,24 @@ with TemporaryDirectory() as folder:
 | `CheckpointStore.load` | 最新校验失败时恢复前一有效版本 | 所有可用版本均无效时明确报错 |
 | `CheckpointStore.save` | 按数量保留最新已发布检查点 | 重复或倒退序号不会覆盖旧版本 |
 | `TrainingRun.snapshot` | 保存跨 epoch 的排列、游标和随机状态 | 损坏的排列或不完整字段触发拒绝 |
+| `WeightedTrainingRun.advance` | 带工况权重的动量提交，逐次提交可核对计数、分配、损失、参数和动量 | 缺席工况保留最新权重且不参与当窗损失和更新 |
+| `WeightedTrainingRun.resume` | 未完成窗口可续跑，续跑与连续训练逐位一致 | 样本工况或工单变化时拒绝恢复 |
 
 `python3 -B -m scripts.verify <workflow>` 可独立运行一个工作流。完整接口、数据契约和验证边界见 [PROJECT_SPEC.md](PROJECT_SPEC.md)。独立测试套件暂缓，仓库提供生产接口的有界工作流检查。
+
+### 带工况权重的训练
+
+工单给出样本工况、初始权重、正上下限、并列顺序和每窗可转移的权重上限，整数权重总计一万。每个累积窗口提交前，以更新前模型在各工况实际样本的平均平方误差为风险，在预算内把权重转向高风险工况；缺席工况保留最新权重且不参与当窗损失和更新。动量提交按在场工况的平均贡献及权重总量归一，并记录可逐次核对的提交解释。
+
+```python
+from stepjournal import TrainingConfig, WeightedTrainingRun
+from stepjournal.fixtures import load_profile_data
+
+data, order = load_profile_data()
+run = WeightedTrainingRun(data, order, TrainingConfig(batch_size=2, accumulation=2))
+run.advance(30)
+print(run.commits[-1].allocation)  # 分工况整数权重，总计 10000
+```
 
 ### SQLite 分支检查点
 
