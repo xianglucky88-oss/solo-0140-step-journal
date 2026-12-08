@@ -47,6 +47,22 @@ with TemporaryDirectory() as folder:
 | `CheckpointStore.save` | 按数量保留最新已发布检查点 | 重复或倒退序号不会覆盖旧版本 |
 | `TrainingRun.snapshot` | 保存跨 epoch 的排列、游标和随机状态 | 损坏的排列或不完整字段触发拒绝 |
 
+### 可选混合精度
+
+`TrainingConfig.mixed_precision` 为空时维持原单精度训练和旧检查点格式。提供 `MixedPrecisionConfig` 后，回归梯度先按当前缩放（二的整数次幂）缩放并舍入为 IEEE 二进制半精度（最近偶数），再按到达顺序以单精度累积；满窗后用同窗缩放还原、按实际样本数归一并沿用原动量规则，还原至更新的全过程逐运算单精度舍入。非有限半精度结果会消费该批、丢弃整个未提交窗口、保留主参数与动量，缩放减半至下限并清零成功计数；连续成功提交达到倍增间隔后，下一窗口缩放翻倍至上限。
+
+```python
+from stepjournal import MixedPrecisionConfig, TrainingConfig, TrainingRun
+from stepjournal.fixtures import regression_data
+
+mixed = MixedPrecisionConfig(initial_scale=8, minimum_scale=1,
+                             maximum_scale=1024, growth_interval=2)
+run = TrainingRun(regression_data(), TrainingConfig(mixed_precision=mixed))
+print(run.advance(9))  # 进度额外包含 scale、skips 与 window_batches
+```
+
+跳过不算优化器提交，也不重放已消费样本，跨 epoch 短批与样本次序保持不变。窗口未满或刚丢弃后保存再恢复，仍得到逐位相同的单精度主参数、动量、缩放和样本顺序；单精度模式与混合精度模式的快照互不兼容，配置或数据身份变化时拒绝恢复。
+
 `python3 -B -m scripts.verify <workflow>` 可独立运行一个工作流。完整接口、数据契约和验证边界见 [PROJECT_SPEC.md](PROJECT_SPEC.md)。独立测试套件暂缓，仓库提供生产接口的有界工作流检查。
 
 ### SQLite 分支检查点

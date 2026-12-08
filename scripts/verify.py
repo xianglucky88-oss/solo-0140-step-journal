@@ -200,9 +200,107 @@ def corrupt_delta():
         return {'bad_revision': incremental, 'intact_ancestor': initial}
 
 
+def mixed_precision():
+    import struct
+    from stepjournal import MixedPrecisionConfig
+    from stepjournal.halffloat import round_float32, to_half
+
+    def half(value):
+        try:
+            return struct.unpack('e', struct.pack('e', float(value)))[0]
+        except (OverflowError, ValueError):
+            value = float(value)
+            return float('nan') if value != value else (float('inf') if value > 0 else float('-inf'))
+
+    data = regression_data()
+
+    # 1. Half-link rounding and binary32 accumulation/commit trajectory, no overflow.
+    mp = MixedPrecisionConfig(initial_scale=8, minimum_scale=1, maximum_scale=1024, growth_interval=2)
+    config = TrainingConfig(mixed_precision=mp)
+    run = TrainingRun(data, config)
+    run.advance(config.accumulation)
+    assert run.mixed.commits == 1 and run.mixed.scale == 8 and run.mixed.successes == 1
+
+    # Recompute the committed window independently from the public sample order and weights.
+    rows = [data.samples[i] for i in run.order.indices]  # first window consumed the full epoch order
+    start_weights = [0.0] * (data.width + 1)
+    window = [0.0] * (data.width + 1)
+    examples = 0
+    for begin in range(0, config.batch_size * config.accumulation, config.batch_size):
+        batch = rows[begin:begin + config.batch_size]
+        derivative = _regression_gradient(start_weights, batch)
+        for i, value in enumerate(derivative):
+            linked = half(value * 8.0)
+            assert linked == to_half(value * 8.0)
+            window[i] = struct.unpack('f', struct.pack('f', window[i] + linked))[0]
+        examples += len(batch)
+    reference_velocity = tuple(
+        struct.unpack('f', struct.pack('f', config.momentum * 0.0 +
+                                       struct.unpack('f', struct.pack('f', total / 8.0))[0] / examples))[0]
+        for total in window
+    )
+    reference_weights = tuple(
+        struct.unpack('f', struct.pack('f', 0.0 - struct.unpack('f', struct.pack('f', config.learning_rate * v))[0]))[0]
+        for v in reference_velocity
+    )
+    assert run.state.velocity == reference_velocity and run.state.weights == reference_weights
+    for value in run.state.weights + run.state.velocity:
+        assert value == round_float32(value)
+
+    # 2. Growth applies to the next window only after the interval of consecutive commits.
+    run.advance(config.accumulation)
+    assert run.mixed.commits == 2 and run.mixed.growth_due and run.mixed.scale == 8
+    run.advance(1)
+    assert run.mixed.scale == 16 and run.mixed.batches == 1 and not run.mixed.growth_due
+
+    # 3. Overflow consumes the batch, discards the whole window and halves to the floor.
+    overflow = MixedPrecisionConfig(initial_scale=2 ** 24, minimum_scale=1,
+                                    maximum_scale=2 ** 24, growth_interval=3)
+    oconfig = TrainingConfig(mixed_precision=overflow)
+    orun = TrainingRun(data, oconfig)
+    orun.advance(2)
+    kept = (orun.state.weights, orun.state.velocity)
+    assert orun.mixed.batches == 0 and orun.mixed.skips == 2 and orun.mixed.scale == 2 ** 22
+    orun.advance(1)
+    assert (orun.state.weights, orun.state.velocity) == kept and orun.mixed.successes == 0
+
+    # 4. Restart at a partial window and right after a discard gives the identical trajectory.
+    continuous = TrainingRun(data, oconfig)
+    continuous.advance(9)
+    with TemporaryDirectory() as directory:
+        store = CheckpointStore(directory)
+        interrupted = TrainingRun(data, oconfig)
+        interrupted.advance(4)
+        store.save(interrupted)
+        resumed = TrainingRun.resume(data, oconfig, store.load().snapshot)
+        resumed.advance(5)
+        assert encode(resumed.snapshot()) == encode(continuous.snapshot())
+        assert resumed.order == continuous.order
+
+    # 5. Old single precision mode and its checkpoint format stay available and unchanged.
+    plain = TrainingRun(data, TrainingConfig())
+    plain.advance(6)
+    assert plain.mixed is None and 'mixed' not in plain.snapshot()
+    return {'commits': run.mixed.commits, 'scale_after_growth': run.mixed.scale,
+            'overflow_skips': orun.mixed.skips, 'scale_after_halving': orun.mixed.scale,
+            'restart_bitwise_equal': True, 'fp32_mode_unchanged': True}
+
+
+def _regression_gradient(weights, batch):
+    dimension = len(weights)
+    totals = [0.0] * dimension
+    for row in batch:
+        prediction = sum(w * x for w, x in zip(weights[:-1], row.features, strict=True)) + weights[-1]
+        residual = prediction - row.target
+        for i, feature in enumerate(row.features):
+            totals[i] += residual * feature
+        totals[-1] += residual
+    return totals
+
+
 WORKFLOWS = {'update': update, 'resume': resume, 'recover': recover, 'retain': retain, 'trace': trace}
 WORKFLOWS.update(chain=checkpoint_chain, fork=independent_branch, compact=compact_checkpoint,
-                 competing=competing_writers, checksum=corrupt_delta)
+                 competing=competing_writers, checksum=corrupt_delta, mixed=mixed_precision)
 
 
 if __name__ == '__main__':

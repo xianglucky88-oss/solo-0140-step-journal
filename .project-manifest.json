@@ -33,7 +33,11 @@
         "stepjournal/accumulator.py",
         "stepjournal/training_state.py",
         "stepjournal/update.py",
-        "stepjournal/state_codec.py"
+        "stepjournal/state_codec.py",
+        "stepjournal/halffloat.py",
+        "stepjournal/mixed.py",
+        "stepjournal/mixed_update.py",
+        "stepjournal/mixed_codec.py"
       ]
     },
     {
@@ -255,6 +259,27 @@
       "success": "失败可定位且早期祖先仍可恢复",
       "failure": "拒绝静默恢复损坏内容",
       "verification": "python3 -B -m scripts.verify checksum"
+    },
+    {
+      "id": "mixed",
+      "name": "可选混合精度窗口提交与跳过",
+      "entry": "TrainingRun.advance",
+      "module_ids": [
+        "training",
+        "optimization",
+        "sampling",
+        "runtime",
+        "persistence"
+      ],
+      "steps": [
+        "链路梯度按当前二的整数次幂缩放后舍入为二进制半精度（最近偶数）",
+        "按梯度到达顺序以单精度累积，满窗后用同窗缩放、实际样本数和原动量规则单精度提交",
+        "非有限半精度结果消费该批并丢弃整个未提交窗口，保留主参数与动量，缩放减半并清零成功计数",
+        "连续成功提交达到倍增间隔后，下一窗口缩放翻倍（受上下限约束）"
+      ],
+      "success": "提交轨迹等同单精度累积参考，且任意批次边界重启得到完全相同的主参数、动量、缩放与样本顺序",
+      "failure": "跳过不算优化器提交也不重放已消费样本；跨模式或损坏的混合状态快照被拒绝",
+      "verification": "python3 -B -m scripts.verify mixed"
     }
   ],
   "complexity": {
@@ -268,7 +293,8 @@
       "从历史检查点分叉",
       "共享祖先物化",
       "并发检查点提交",
-      "差分链错误定位"
+      "差分链错误定位",
+      "可选混合精度窗口提交与跳过"
     ]
   }
 }
