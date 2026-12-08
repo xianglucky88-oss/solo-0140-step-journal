@@ -79,6 +79,16 @@
         "stepjournal/lineage_read.py",
         "stepjournal/snapshots_delta.py"
       ]
+    },
+    {
+      "id": "handoff",
+      "responsibility": "窗口内换手、授权与乱序回报去重、持久化贡献台账与完整窗口提交",
+      "paths": [
+        "stepjournal/window_plan.py",
+        "stepjournal/handoff.py",
+        "stepjournal/window.py",
+        "tests/test_handoff.py"
+      ]
     }
   ],
   "workflows": [
@@ -255,6 +265,28 @@
       "success": "失败可定位且早期祖先仍可恢复",
       "failure": "拒绝静默恢复损坏内容",
       "verification": "python3 -B -m scripts.verify checksum"
+    },
+    {
+      "id": "handoff",
+      "name": "窗口内换手与乱序回报",
+      "entry": "WindowHandoff.create / WindowHandoff.report / WindowHandoff.commit",
+      "module_ids": [
+        "handoff",
+        "sampling",
+        "optimization",
+        "training",
+        "persistence",
+        "runtime"
+      ],
+      "steps": [
+        "在累积窗口边界建立固定微批次序与样本身份的窗口计划",
+        "未确认任务可转派并签发新授权，旧授权回报拒绝",
+        "多节点乱序回报经持久化台账去重，已确认贡献跨重启有效",
+        "完整窗口按规范次序聚合后一次提交，结果等同连续串行训练"
+      ],
+      "success": "换手、重启与乱序回报同时发生时样本身份、贡献次数、更新顺序与串行一致，梯度/动量/参数逐分量误差不超过 1e-10",
+      "failure": "失效授权、样本身份不符、重复冲突回报与不完整窗口均被拒绝",
+      "verification": "python3 -B -m scripts.verify handoff"
     }
   ],
   "complexity": {
@@ -268,7 +300,8 @@
       "从历史检查点分叉",
       "共享祖先物化",
       "并发检查点提交",
-      "差分链错误定位"
+      "差分链错误定位",
+      "窗口内换手与乱序回报去重"
     ]
   }
 }

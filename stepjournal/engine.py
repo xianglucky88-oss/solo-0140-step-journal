@@ -34,6 +34,19 @@ class TrainingRun:
     def snapshot(self):
         return make_snapshot(self)
 
+    def handoff(self, ledger, *, window_id=None):
+        """Open a durable in-window handoff for the current boundary window.
+
+        The run must be parked at an update boundary (empty pending
+        accumulator), exactly as after :meth:`advance` completes a window.
+        The returned :class:`~stepjournal.handoff.WindowHandoff` accepts
+        out-of-order microbatch reports from replacement nodes; committing it
+        yields a run equivalent to advancing ``config.accumulation`` batches
+        serially.
+        """
+        from .handoff import WindowHandoff
+        return WindowHandoff.create(self, ledger, window_id=window_id)
+
     @classmethod
     def resume(cls, dataset, config, document):
         return restore_run(cls(dataset, config), document)

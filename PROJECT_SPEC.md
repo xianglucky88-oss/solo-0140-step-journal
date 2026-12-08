@@ -50,3 +50,16 @@
 - `LineageStore.materialize` 执行共享祖先物化。分支指针和后继内容保持一致。边界为损坏的祖先先拒绝重建。
 - `LineageStore.record` 执行并发检查点提交。仅一个写者推进分支。边界为陈旧写者收到 HeadChanged。
 - `LineageStore.resume` 执行差分链错误定位。失败可定位且早期祖先仍可恢复。边界为拒绝静默恢复损坏内容。
+
+## 窗口内换手与乱序回报
+
+训练节点在一个未提交累积窗口内退出后，`TrainingRun.resume` 只恢复单一次序运行，不能接纳其他节点对同一窗口的乱序回报。`stepjournal.handoff` 在不改变串行次序、微批划分与更新边界的前提下提供协调层：
+
+- `WindowPlan` 从窗口边界（`pending` 为空、`batches` 为 `accumulation` 整数倍）枚举恰好 `config.accumulation` 个微批，固定每槽位的有序样本下标、窗口起始权重/动量、提交后游标与随机状态；枚举使用随机状态克隆，不修改源运行。跨 epoch 的最后短批按实际样本数计入 `examples`。
+- `HandoffStore` 以本机 SQLite 事务持久化窗口计划、授权代次（grant）与每槽位唯一已接受贡献；写操作 `BEGIN IMMEDIATE` 串行化，支持线程与多进程共享同一路径，已确认贡献跨重启有效。
+- `WindowHandoff.create(run, ledger)` 从边界开窗口；`WindowHandoff.adopt(run, ledger)` 接管持有部分 pending 的死亡串行节点：按种子重放重建窗口起点游标并校验当前游标/随机状态，已处理前缀按规范计划重算并登记为已确认。`WindowHandoff.open/open_latest` 重连持久化台账，且校验数据与配置身份。
+- `assign(slot, node_id)` 为未确认槽位签发授权令牌；重复转派生成新一代并作废旧令牌，`revoke`/`revoke_slot` 可显式失效。`report(token, gradient, indices=...)` 校验授权当前有效、窗口未提交、梯度维度与有限性、样本身份与计划逐位一致；未知令牌报 `AuthorizationInvalid`，失效/被取代令牌报 `AuthorizationRevoked`。
+- 同一 `(window, slot)` 只接受一条贡献：同载荷或同 `report_id` 的重复投递幂等返回 `duplicate=True`；冲突载荷报 `DuplicateContribution`；已确认槽位再派报 `TaskConfirmed`；身份不符报 `SampleIdentityMismatch`；窗口已提交后的变更报 `WindowCommitted`。同一逻辑样本在跨轮窗口的不同微批中出现时，按连续串行语义各贡献一次（去重单位是槽位回报，不是跨槽位样本）。
+- `commit` 仅在全部槽位到齐后执行（否则 `WindowIncomplete` 并列出缺失槽位）：按槽位次序以与 `Accumulator.add` 相同的运算顺序累加归一化前梯度，再调用同一 `momentum_step` 完成唯一一次更新，构造提交后 `TrainingRun` 并持久化快照；重复 commit 回放已提交状态而不二次更新。
+- 等价边界：换手、重启与乱序回报任意组合时，逐次提交的样本身份序列、每窗口贡献次数（含跨轮重复）、更新序号与连续串行训练一致；归一化前梯度、动量与更新后参数逐分量绝对误差不超过 `1e-10`（同序运算与 JSON 浮点往返下实测为 0）。提交产物可经 `CheckpointStore`/`LineageStore` 保存恢复，原单机 `advance` 与既有恢复入口行为不变。
+- 验证入口：`python3 -B -m scripts.verify handoff`（六窗口混沌换手 + 重启 + 陈旧授权 + 身份拒绝 + 重复去重 + 线程并发 + 检查点/谱系互操作）与 `python3 -B -m unittest tests.test_handoff`（17 项，含真实多进程共享台账）。

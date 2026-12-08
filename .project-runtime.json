@@ -47,6 +47,10 @@
     {
       "workflow_id": "checksum",
       "command": "python3 -B -m scripts.verify checksum"
+    },
+    {
+      "workflow_id": "handoff",
+      "command": "python3 -B -m scripts.verify handoff"
     }
   ]
 }
