@@ -16,6 +16,9 @@ class TrainingRun:
         self.random = seeded(config.seed)
         self.order = fresh_order(len(dataset.samples), self.random)
 
+    def _process_batch(self, rows):
+        return process_batch(self.state, rows, self.config)
+
     def advance(self, batches):
         if type(batches) is not int or batches < 0:
             raise ValueError('batches must be a nonnegative integer')
@@ -23,12 +26,15 @@ class TrainingRun:
             mark = self.random.getstate() if self.order.offset == len(self.order.indices) else None
             indices, order = take_batch(self.order, self.config.batch_size, self.random)
             try:
-                state = process_batch(self.state, [self.dataset.samples[i] for i in indices], self.config)
+                state = self._process_batch([self.dataset.samples[i] for i in indices])
             except ArithmeticError:
                 if mark is not None:
                     self.random.setstate(mark)
                 raise
             self.state, self.order = state, order
+        return self.summary()
+
+    def summary(self):
         return summary(self)
 
     def snapshot(self):

@@ -47,6 +47,22 @@
     {
       "workflow_id": "checksum",
       "command": "python3 -B -m scripts.verify checksum"
+    },
+    {
+      "workflow_id": "private_update",
+      "command": "python3 -B -m scripts.verify private_update"
+    },
+    {
+      "workflow_id": "private_resume",
+      "command": "python3 -B -m scripts.verify private_resume"
+    },
+    {
+      "workflow_id": "private_budget",
+      "command": "python3 -B -m scripts.verify private_budget"
+    },
+    {
+      "workflow_id": "private_fork",
+      "command": "python3 -B -m scripts.verify private_fork"
     }
   ]
 }

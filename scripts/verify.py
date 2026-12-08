@@ -205,6 +205,204 @@ WORKFLOWS.update(chain=checkpoint_chain, fork=independent_branch, compact=compac
                  competing=competing_writers, checksum=corrupt_delta)
 
 
+def _private_setup():
+    from stepjournal import PrivacyConfig, TrainingConfig
+    from stepjournal.fixtures import private_regression_data
+
+    return private_regression_data(), TrainingConfig(), PrivacyConfig(
+        clip_norm=1.5, noise_scale=0.7, denominator=4, seed=123)
+
+
+def private_update():
+    from math import sqrt
+    from stepjournal import PrivateTrainingRun
+    from stepjournal.gradient import gradient
+    from stepjournal.optimizer import momentum_step
+    from stepjournal.privacy import clip_gradient
+    from stepjournal.random_source import seeded
+
+    data, config, privacy = _private_setup()
+    run = PrivateTrainingRun(data, config, privacy)
+    run.advance(3)
+    assert run.state.updates == 1 and run.state.pending.batches == 0
+
+    # Recompute the window independently at the window-start parameters.
+    rng = seeded(config.seed)
+    indices = list(range(len(data.samples)))
+    rng.shuffle(indices)
+    window_indices = indices[:config.accumulation * config.batch_size]
+    origin = (0.0,) * (data.width + 1)
+    totals = {}
+    for index in window_indices:
+        row = data.samples[index]
+        values = gradient(origin, [row])
+        bucket = totals.setdefault(row.subject, [0.0] * len(origin))
+        for coordinate in range(len(origin)):
+            bucket[coordinate] += values[coordinate]
+    clipped = {name: clip_gradient(tuple(values), privacy.clip_norm) for name, values in totals.items()}
+    noise = seeded(privacy.seed)
+    derivative = tuple(
+        (sum(clipped[name][coordinate] for name in clipped) + noise.gauss(0.0, privacy.noise_scale))
+        / privacy.denominator for coordinate in range(len(origin)))
+    weights, velocity = momentum_step(origin, origin, derivative, 1, config)
+    assert weights == run.state.weights and velocity == run.state.velocity
+
+    # Vectors within the norm keep their exact values; the intercept participates.
+    assert clip_gradient((0.3, -0.4, 0.0), 1.0) == (0.3, -0.4, 0.0)
+    assert clip_gradient((0.0, 0.0, 3.0), 1.0) == (0.0, 0.0, 1.0)
+
+    # A short final micro-batch is counted by its actual number of samples.
+    run.advance(1)
+    assert run.state.pending.batches == 1 and run.state.pending.examples == 1
+    progress = run.summary()
+    assert not set(progress.__dataclass_fields__) & {'mse', 'loss', 'gradient', 'noise'}
+    return {'updates': progress.updates, 'window_batches': progress.window_batches,
+            'short_batch_examples': progress.pending_examples, 'subjects_in_open_window': progress.subjects,
+            'clipped_release_matches_reference': True, 'public_fields': sorted(progress.__dataclass_fields__)}
+
+
+def private_resume():
+    from stepjournal import PrivateTrainingRun
+    from stepjournal.json_codec import encode
+
+    data, config, privacy = _private_setup()
+    continuous = PrivateTrainingRun(data, config, privacy)
+    continuous.advance(7)
+
+    interrupted = PrivateTrainingRun(data, config, privacy)
+    interrupted.advance(4)
+    snapshot = interrupted.snapshot()
+    assert snapshot['privacy'] == privacy.identity() and 'private_random' in snapshot
+    restored = PrivateTrainingRun.resume(data, config, privacy, snapshot)
+    restored.advance(3)
+    assert encode(restored.snapshot()) == encode(continuous.snapshot())
+
+    changed = dict(snapshot)
+    changed['privacy'] = dict(privacy.identity(), seed=privacy.seed + 1)
+    with TestCase().assertRaises(ValueError):
+        PrivateTrainingRun.resume(data, config, privacy, changed)
+    return {'windows': restored.state.updates, 'bitwise_equal_after_resume': True,
+            'privacy_identity_change_rejected': True, 'progress': asdict(restored.summary())}
+
+
+def private_budget():
+    from pathlib import Path
+    from stepjournal import BudgetRejected, HeadChanged, LineageStore, PrivateTrainingRun, RequestReused
+
+    data, config, privacy = _private_setup()
+    with TemporaryDirectory() as directory:
+        store = LineageStore(Path(directory) / 'private.sqlite3')
+        store.create_budget('shared', 2)
+        run = PrivateTrainingRun(data, config, privacy)
+        run.advance(3)
+
+        partial = PrivateTrainingRun(data, config, privacy)
+        partial.advance(1)
+        with TestCase().assertRaises(BudgetRejected):
+            store.release('main', partial, expected=None, pool='shared', request_id='before-window')
+        assert store.head('main') is None
+
+        first = store.release('main', run, expected=None, pool='shared', request_id='release-1')
+        assert first.remaining == 1 and store.budget_balance('shared') == 1
+        assert store.budget_pool('main') == 'shared'
+        assert store.release('main', run, expected=None, pool='shared', request_id='release-1') == first
+
+        with TestCase().assertRaises(BudgetRejected):
+            store.record('main', run, expected=first.revision)
+
+        run.advance(3)
+        second = store.release('main', run, expected=first.revision, pool='shared', request_id='release-2')
+        assert second.remaining == 0 and store.budget_balance('shared') == 0
+
+        run.advance(3)
+        head_before = store.head('main')
+        with TestCase().assertRaises(BudgetRejected):
+            store.release('main', run, expected=second.revision, pool='shared', request_id='release-3')
+        assert store.head('main') == head_before
+        with TestCase().assertRaises(RequestReused):
+            store.release('main', run, expected=second.revision, pool='shared', request_id='release-1')
+        with TestCase().assertRaises(HeadChanged):
+            store.release('main', run, expected=second.revision + 99, pool='shared', request_id='stale')
+
+        reopened = LineageStore(Path(directory) / 'private.sqlite3')
+        assert reopened.budget_balance('shared') == 0
+        assert reopened.release_receipt('release-1') == first
+        return {'pool': first.pool, 'charged_windows': [first.window, second.window],
+                'remaining_after_restart': reopened.budget_balance('shared'),
+                'receipt_survives_restart': True, 'rejected_head_unchanged': True}
+
+
+def private_fork():
+    from concurrent.futures import ThreadPoolExecutor
+    from pathlib import Path
+    from threading import Barrier
+    from stepjournal import BudgetRejected, LineageStore, PrivateTrainingRun
+    from stepjournal.json_codec import encode
+
+    data, config, privacy = _private_setup()
+    with TemporaryDirectory() as directory:
+        path = Path(directory) / 'fork.sqlite3'
+        store = LineageStore(path)
+        store.create_budget('shared', 2)
+        run = PrivateTrainingRun(data, config, privacy)
+        run.advance(3)
+        base = store.release('main', run, expected=None, pool='shared', request_id='main-1')
+        store.fork('main', 'a', revision=base.revision)
+        store.fork('main', 'b', revision=base.revision)
+        assert store.budget_balance('shared') == 1
+
+        # A branch opened from an older checkpoint spends the pool's current balance.
+        branch = store.resume('a', data, config)
+        branch.advance(3)
+        receipt = store.release('a', branch, expected=base.revision, pool='shared', request_id='a-1')
+        assert receipt.remaining == 0 and store.budget_pool('a') == 'shared'
+        assert store.head('main') == base.revision
+
+        # Resuming a trusted private checkpoint then continuing equals continuous training.
+        continuous = PrivateTrainingRun(data, config, privacy)
+        continuous.advance(6)
+        resumed = store.resume('main', data, config)
+        resumed.advance(3)
+        assert encode(resumed.snapshot()) == encode(continuous.snapshot())
+
+        # Refill one unit, then fork two fresh branches that race for the last unit.
+        assert store.refill_budget('shared', 1) == 1
+        store.fork('a', 'c', revision=receipt.revision)
+        race_c = store.resume('c', data, config)
+        race_c.advance(3)
+        race_b = store.resume('b', data, config)
+        race_b.advance(3)
+        expected_c, expected_b = store.head('c'), store.head('b')
+        barrier = Barrier(2, timeout=10)
+
+        def contend(branch, worker, expected, request_id):
+            writer = LineageStore(path)
+            barrier.wait()
+            try:
+                return writer.release(branch, worker, expected=expected,
+                                      pool='shared', request_id=request_id)
+            except BudgetRejected:
+                return None
+
+        with ThreadPoolExecutor(max_workers=2) as workers:
+            outcomes = list(workers.map(contend, ('c', 'b'), (race_c, race_b),
+                                        (expected_c, expected_b), ('race-c', 'race-b')))
+        assert len([item for item in outcomes if item is not None]) == 1
+        assert outcomes.count(None) == 1
+        rejected = 'b' if outcomes[0] is not None else 'c'
+        assert store.head(rejected) == (expected_b if rejected == 'b' else expected_c)
+        assert store.budget_balance('shared') == 0
+        return {'fork_revision': base.revision, 'shared_pool': store.budget_pool('a'),
+                'concurrent_successes': 1, 'concurrent_rejections': 1,
+                'rejected_branch_head': store.head(rejected),
+                'resume_equals_continuous': True}
+
+
+WORKFLOWS.update(private_update=private_update, private_resume=private_resume,
+                 private_budget=private_budget, private_fork=private_fork)
+
+
+
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description='Check recovery and journal durability with isolated checkpoint stores')
     parser.add_argument('workflow', nargs='?', default='all', choices=['all', *WORKFLOWS])

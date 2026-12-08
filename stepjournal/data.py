@@ -6,10 +6,13 @@ from math import isfinite
 class Sample:
     features: tuple[float, ...]
     target: float
+    subject: str | None = None
 
     def __post_init__(self):
         object.__setattr__(self, 'features', tuple(float(x) for x in self.features))
         object.__setattr__(self, 'target', float(self.target))
+        if self.subject is not None and (not isinstance(self.subject, str) or not self.subject):
+            raise ValueError('subject identifier must be a nonempty string')
 
 
 @dataclass(frozen=True)

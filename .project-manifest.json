@@ -79,6 +79,25 @@
         "stepjournal/lineage_read.py",
         "stepjournal/snapshots_delta.py"
       ]
+    },
+    {
+      "id": "privacy",
+      "responsibility": "主体窗口总梯度、欧氏范数截断、独立坐标高斯噪声与固定分母归一",
+      "paths": [
+        "stepjournal/subjects.py",
+        "stepjournal/privacy.py",
+        "stepjournal/private_update.py",
+        "stepjournal/private_engine.py",
+        "stepjournal/private_progress.py",
+        "stepjournal/restore_private.py"
+      ]
+    },
+    {
+      "id": "release",
+      "responsibility": "共享整数预算池、分支绑定、原子扣款与幂等发布回执",
+      "paths": [
+        "stepjournal/release.py"
+      ]
     }
   ],
   "workflows": [
@@ -255,6 +274,78 @@
       "success": "失败可定位且早期祖先仍可恢复",
       "failure": "拒绝静默恢复损坏内容",
       "verification": "python3 -B -m scripts.verify checksum"
+    },
+    {
+      "id": "private_update",
+      "name": "主体窗口裁剪与噪声更新",
+      "entry": "PrivateTrainingRun.advance",
+      "module_ids": [
+        "privacy",
+        "training",
+        "optimization",
+        "runtime"
+      ],
+      "steps": [
+        "在窗口起始参数处累加各主体总梯度并按欧氏范数截断",
+        "受限贡献加独立高斯噪声、按固定分母归一后进入动量参考"
+      ],
+      "success": "发布参数和动量与独立参考一致，截距参与度量且限额内保持原值",
+      "failure": "非有限梯度或缺少主体标识时报错",
+      "verification": "python3 -B -m scripts.verify private_update"
+    },
+    {
+      "id": "private_resume",
+      "name": "私有检查点确定性续跑",
+      "entry": "PrivateTrainingRun.resume",
+      "module_ids": [
+        "privacy",
+        "runtime",
+        "persistence",
+        "verification"
+      ],
+      "steps": [
+        "快照保存隐私配置与噪声随机状态",
+        "续跑与连续训练在同一噪声条件下逐位一致"
+      ],
+      "success": "续跑和连续训练得到相同模型、动量、游标及噪声状态",
+      "failure": "隐私身份变化或损坏主体字段触发拒绝",
+      "verification": "python3 -B -m scripts.verify private_resume"
+    },
+    {
+      "id": "private_budget",
+      "name": "共享额度原子发布",
+      "entry": "LineageStore.release",
+      "module_ids": [
+        "release",
+        "lineage",
+        "privacy",
+        "persistence"
+      ],
+      "steps": [
+        "仅完整窗口可发布，发布与余额扣减在同一事务内完成",
+        "请求重送返回原回执，改投窗口、分支或预算池被拒绝"
+      ],
+      "success": "重启后发布和扣款同时成立，回执不泄露损失、梯度或噪声",
+      "failure": "额度耗尽或未完成窗口被拒绝且已发布头保持原位",
+      "verification": "python3 -B -m scripts.verify private_budget"
+    },
+    {
+      "id": "private_fork",
+      "name": "同源分支共享额度并发",
+      "entry": "LineageStore.fork",
+      "module_ids": [
+        "release",
+        "lineage",
+        "privacy",
+        "runtime"
+      ],
+      "steps": [
+        "从同一回归检查点分叉并绑定同一整数预算池",
+        "余额只够一次时并发申请最多一笔成功"
+      ],
+      "success": "旧检查点分支使用实际余额，失败分支头保持原位",
+      "failure": "非共享池或陈旧窗口的发布被拒绝",
+      "verification": "python3 -B -m scripts.verify private_fork"
     }
   ],
   "complexity": {
@@ -268,7 +359,11 @@
       "从历史检查点分叉",
       "共享祖先物化",
       "并发检查点提交",
-      "差分链错误定位"
+      "差分链错误定位",
+      "主体窗口贡献截断",
+      "独立坐标高斯噪声发布",
+      "共享整数发布额度",
+      "幂等发布与并发互斥"
     ]
   }
 }
