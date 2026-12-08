@@ -1,0 +1,175 @@
+{
+  "name": "Step Journal",
+  "project_shape": "library",
+  "modules": [
+    {
+      "id": "training",
+      "responsibility": "回归样本、模型预测与批梯度",
+      "paths": [
+        "stepjournal/data.py",
+        "stepjournal/predictor.py",
+        "stepjournal/gradient.py",
+        "stepjournal/loss.py",
+        "stepjournal/fixtures.py"
+      ]
+    },
+    {
+      "id": "sampling",
+      "responsibility": "随机状态、洗牌排列与顺序游标",
+      "paths": [
+        "stepjournal/random_source.py",
+        "stepjournal/randomness.py",
+        "stepjournal/shuffle.py",
+        "stepjournal/sample_order.py",
+        "stepjournal/schedule.py",
+        "stepjournal/cursor_codec.py"
+      ]
+    },
+    {
+      "id": "optimization",
+      "responsibility": "动量、累积和一次更新的状态转换",
+      "paths": [
+        "stepjournal/optimizer.py",
+        "stepjournal/accumulator.py",
+        "stepjournal/training_state.py",
+        "stepjournal/update.py",
+        "stepjournal/state_codec.py"
+      ]
+    },
+    {
+      "id": "persistence",
+      "responsibility": "检查点加锁、校验、发布及保留",
+      "paths": [
+        "stepjournal/directory_lock.py",
+        "stepjournal/envelope.py",
+        "stepjournal/records.py",
+        "stepjournal/atomic.py",
+        "stepjournal/durability.py",
+        "stepjournal/retention.py",
+        "stepjournal/recovery.py",
+        "stepjournal/checkpoint_store.py"
+      ]
+    },
+    {
+      "id": "runtime",
+      "responsibility": "训练生命周期、快照与可观察进度",
+      "paths": [
+        "stepjournal/__init__.py",
+        "stepjournal/config.py",
+        "stepjournal/engine.py",
+        "stepjournal/restore.py",
+        "stepjournal/snapshot.py",
+        "stepjournal/progress.py"
+      ]
+    },
+    {
+      "id": "verification",
+      "responsibility": "稳定数据身份与严谨的 JSON 字段检查",
+      "paths": [
+        "stepjournal/identities.py",
+        "stepjournal/json_codec.py",
+        "stepjournal/wire_fields.py"
+      ]
+    }
+  ],
+  "workflows": [
+    {
+      "id": "update",
+      "name": "累积梯度与动量更新",
+      "entry": "TrainingRun.advance",
+      "module_ids": [
+        "training",
+        "sampling",
+        "optimization",
+        "runtime"
+      ],
+      "steps": [
+        "通过 TrainingRun.advance 提交对应输入",
+        "小批累积至阈值后一次更新，损失下降"
+      ],
+      "success": "小批累积至阈值后一次更新，损失下降",
+      "failure": "更新前保留部分梯度且权重保持原值",
+      "verification": "python3 -B -m scripts.verify update"
+    },
+    {
+      "id": "resume",
+      "name": "跨检查点续跑",
+      "entry": "TrainingRun.resume",
+      "module_ids": [
+        "runtime",
+        "persistence",
+        "sampling",
+        "training",
+        "optimization"
+      ],
+      "steps": [
+        "通过 TrainingRun.resume 提交对应输入",
+        "续跑和连续训练得到相同模型、动量及游标"
+      ],
+      "success": "续跑和连续训练得到相同模型、动量及游标",
+      "failure": "配置或训练集身份变化时拒绝恢复",
+      "verification": "python3 -B -m scripts.verify resume"
+    },
+    {
+      "id": "recover",
+      "name": "有序检查点回退",
+      "entry": "CheckpointStore.load",
+      "module_ids": [
+        "persistence",
+        "runtime",
+        "verification"
+      ],
+      "steps": [
+        "通过 CheckpointStore.load 提交对应输入",
+        "最新校验失败时恢复前一有效版本"
+      ],
+      "success": "最新校验失败时恢复前一有效版本",
+      "failure": "所有可用版本均无效时明确报错",
+      "verification": "python3 -B -m scripts.verify recover"
+    },
+    {
+      "id": "retain",
+      "name": "原子发布与历史保留",
+      "entry": "CheckpointStore.save",
+      "module_ids": [
+        "persistence",
+        "runtime",
+        "verification"
+      ],
+      "steps": [
+        "通过 CheckpointStore.save 提交对应输入",
+        "按数量保留最新已发布检查点"
+      ],
+      "success": "按数量保留最新已发布检查点",
+      "failure": "重复或倒退序号不会覆盖旧版本",
+      "verification": "python3 -B -m scripts.verify retain"
+    },
+    {
+      "id": "trace",
+      "name": "可重放采样与余量快照",
+      "entry": "TrainingRun.snapshot",
+      "module_ids": [
+        "sampling",
+        "training",
+        "runtime",
+        "persistence"
+      ],
+      "steps": [
+        "通过 TrainingRun.snapshot 提交对应输入",
+        "保存跨 epoch 的排列、游标和随机状态"
+      ],
+      "success": "保存跨 epoch 的排列、游标和随机状态",
+      "failure": "损坏的排列或不完整字段触发拒绝",
+      "verification": "python3 -B -m scripts.verify trace"
+    }
+  ],
+  "complexity": {
+    "mechanisms": [
+      "累积梯度与动量更新",
+      "跨检查点续跑",
+      "有序检查点回退",
+      "原子发布与历史保留",
+      "可重放采样与余量快照"
+    ]
+  }
+}

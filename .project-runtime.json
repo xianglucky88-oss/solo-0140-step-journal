@@ -1,0 +1,32 @@
+{
+  "language": "Python 3.11.2",
+  "platform": "Linux",
+  "project_shape": "library",
+  "source_extensions": [
+    ".py"
+  ],
+  "testing": "deferred",
+  "build_command": "python3 -m compileall -q stepjournal scripts",
+  "workflow_checks": [
+    {
+      "workflow_id": "update",
+      "command": "python3 -B -m scripts.verify update"
+    },
+    {
+      "workflow_id": "resume",
+      "command": "python3 -B -m scripts.verify resume"
+    },
+    {
+      "workflow_id": "recover",
+      "command": "python3 -B -m scripts.verify recover"
+    },
+    {
+      "workflow_id": "retain",
+      "command": "python3 -B -m scripts.verify retain"
+    },
+    {
+      "workflow_id": "trace",
+      "command": "python3 -B -m scripts.verify trace"
+    }
+  ]
+}
