@@ -1,6 +1,7 @@
 import argparse
 import json
 import platform
+from unittest import TestCase
 
 from dataclasses import asdict
 from pathlib import Path
@@ -36,9 +37,11 @@ def resume():
         assert restored.state == saved_state and restored.state.pending.examples == 6
         restored.advance(25)
         assert encode(restored.snapshot()) == encode(continuous.snapshot())
-        expect(ValueError, lambda: TrainingRun.resume(data, TrainingConfig(seed=23), recovered.snapshot))
+        with TestCase().assertRaises(ValueError):
+            TrainingRun.resume(data, TrainingConfig(seed=23), recovered.snapshot)
         other_data = Dataset(tuple(reversed(data.samples)))
-        expect(ValueError, lambda: TrainingRun.resume(other_data, config, recovered.snapshot))
+        with TestCase().assertRaises(ValueError):
+            TrainingRun.resume(other_data, config, recovered.snapshot)
     return {'resumed_at': recovered.sequence, 'final': asdict(restored.advance(0)), 'identical_snapshot': True}
 
 
@@ -62,8 +65,9 @@ def recover():
         restored.advance(15)
         assert encode(restored.snapshot()) == encode(continuous.snapshot())
         first.write_bytes(b'corrupt')
-        error = expect(UnavailableCheckpoint, store.load)
-        assert len(error.skipped) == 2
+        with TestCase().assertRaises(UnavailableCheckpoint) as error:
+            store.load()
+        assert len(error.exception.skipped) == 2
         return {'fallback': recovered.sequence, 'skipped': recovered.skipped, 'bitwise_equal_after_replay': True}
 
 
@@ -75,7 +79,8 @@ def retain():
         for _ in range(4):
             run.advance(1)
             paths.append(store.save(run))
-        expect(ValueError, lambda: store.save(run))
+        with TestCase().assertRaises(ValueError):
+            store.save(run)
         assert not any(path.exists() for path in paths[:2]) and all(path.exists() for path in paths[2:])
         assert store.load().sequence == 4
         return {'retained': [path.name for path in paths if path.exists()], 'duplicate_rejected': True}
@@ -92,30 +97,119 @@ def trace():
         assert original.order == restored.order
     bad = restored.snapshot()
     bad['cursor']['indices'] = [0] * len(data.samples)
-    expect(ValueError, lambda: TrainingRun.resume(data, config, bad))
+    with TestCase().assertRaises(ValueError):
+        TrainingRun.resume(data, config, bad)
     return {'crossed_epoch': progress.epoch, 'verified_batches_after_restart': 12, 'invalid_cursor_rejected': True}
 
 
+def lineage_fixture(directory, depth=1):
+    from stepjournal import LineageStore
+
+    data, config = regression_data(), TrainingConfig()
+    store = LineageStore(Path(directory) / 'revisions.sqlite3', max_delta_depth=depth)
+    run = TrainingRun(data, config)
+    run.advance(4)
+    initial = store.record('main', run, expected=None)
+    run.advance(1)
+    incremental = store.record('main', run, expected=initial)
+    return store, data, config, run, initial, incremental
+
+
+def checkpoint_chain():
+    with TemporaryDirectory() as directory:
+        store, data, config, run, initial, incremental = lineage_fixture(directory)
+        assert store.resume('main', data, config).snapshot() == run.snapshot()
+        assert run.state.pending.examples > 0
+        assert store.record('main', run, expected=incremental) == incremental
+        run.advance(1)
+        final = store.record('main', run, expected=incremental)
+        assert store.resume('main', data, config, revision=incremental).state.batches == 5
+        chain = store.history('main')
+        assert [(row['revision'], row['kind']) for row in chain] == [(final, 'full'), (incremental, 'delta'), (initial, 'full')]
+        return {'revisions': chain, 'depth_limit': 1}
+
+
+def independent_branch():
+    with TemporaryDirectory() as directory:
+        store, data, config, run, initial, incremental = lineage_fixture(directory)
+        assert store.fork('main', 'comparison', revision=initial) == initial
+        forked = store.resume('comparison', data, config)
+        forked.advance(10)
+        child = store.record('comparison', forked, expected=initial)
+        assert store.head('main') == incremental
+        with TestCase().assertRaises(ValueError):
+            store.resume('comparison', data, config, revision=incremental)
+        continuous = TrainingRun(data, config)
+        continuous.advance(14)
+        assert store.resume('comparison', data, config).snapshot() == continuous.snapshot()
+        return {'parent': initial, 'main': incremental, 'comparison': child}
+
+
+def compact_checkpoint():
+    with TemporaryDirectory() as directory:
+        store, data, config, run, _, rev = lineage_fixture(directory, depth=4)
+        store.fork('main', 'branch')
+        run.advance(1)
+        child = store.record('branch', run, expected=rev)
+        before = store.resume('branch', data, config).snapshot()
+        assert store.materialize('main') == 1
+        assert store.materialize('main') == 0
+        assert store.head('branch') == child and store.resume('branch', data, config).snapshot() == before
+        return {'materialized': rev, 'dependent_revision': child}
+
+
+def competing_writers():
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+    from stepjournal import HeadChanged, LineageStore
+
+    with TemporaryDirectory() as directory:
+        store, data, config, _, _, expected = lineage_fixture(directory)
+        barrier = Barrier(2, timeout=5)
+
+        def attempt(count):
+            writer = LineageStore(store.path)
+            run = writer.resume('main', data, config)
+            run.advance(count)
+            barrier.wait()
+            try:
+                return writer.record('main', run, expected=expected)
+            except HeadChanged:
+                return None
+
+        with ThreadPoolExecutor(max_workers=2) as workers:
+            results = list(workers.map(attempt, (1, 2)))
+        assert results.count(None) == 1 and store.head('main') in results
+        assert len(store.history('main')) == 3
+        return {'accepted': 1, 'stale': 1, 'head': store.head('main')}
+
+
+def corrupt_delta():
+    import sqlite3
+    from contextlib import closing
+    from stepjournal import InvalidLineage
+
+    with TemporaryDirectory() as directory:
+        store, data, config, _, initial, incremental = lineage_fixture(directory)
+        assert store.history('main')[0]['kind'] == 'delta'
+        with closing(sqlite3.connect(store.path)) as db, db:
+            db.execute('UPDATE training_revision SET digest=? WHERE revision=?', ('corrupt', incremental))
+        with TestCase().assertRaises(InvalidLineage):
+            store.resume('main', data, config)
+        assert store.resume('main', data, config, revision=initial).state.batches == 4
+        return {'bad_revision': incremental, 'intact_ancestor': initial}
+
+
 WORKFLOWS = {'update': update, 'resume': resume, 'recover': recover, 'retain': retain, 'trace': trace}
-
-
-def expect(error, operation):
-    try:
-        operation()
-    except error as exc:
-        return exc
-    raise AssertionError(f'expected {error.__name__}')
-
-
-def main():
-    parser = argparse.ArgumentParser(description='Run bounded sample workflows against the production API')
-    parser.add_argument('workflow', nargs='?', default='all', choices=('all', *WORKFLOWS))
-    choice = parser.parse_args().workflow
-    selected = WORKFLOWS if choice == 'all' else {choice: WORKFLOWS[choice]}
-    report = {name: operation() for name, operation in selected.items()}
-    print(json.dumps({'python': platform.python_version(), 'system': platform.system(),
-                      'machine': platform.machine(), 'workflows': report}, ensure_ascii=False, sort_keys=True))
+WORKFLOWS.update(chain=checkpoint_chain, fork=independent_branch, compact=compact_checkpoint,
+                 competing=competing_writers, checksum=corrupt_delta)
 
 
 if __name__ == '__main__':
-    main()
+    parser = argparse.ArgumentParser(description='Check recovery and journal durability with isolated checkpoint stores')
+    parser.add_argument('workflow', nargs='?', default='all', choices=['all', *WORKFLOWS])
+    selected = parser.parse_args().workflow
+    names = tuple(WORKFLOWS) if selected == 'all' else (selected,)
+    outcomes = {name: WORKFLOWS[name]() for name in names}
+    print(json.dumps(dict(python=platform.python_version(), system=platform.system(),
+                          machine=platform.machine(), workflows=outcomes), indent=2))

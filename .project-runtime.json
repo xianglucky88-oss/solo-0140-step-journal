@@ -27,6 +27,26 @@
     {
       "workflow_id": "trace",
       "command": "python3 -B -m scripts.verify trace"
+    },
+    {
+      "workflow_id": "chain",
+      "command": "python3 -B -m scripts.verify chain"
+    },
+    {
+      "workflow_id": "fork",
+      "command": "python3 -B -m scripts.verify fork"
+    },
+    {
+      "workflow_id": "compact",
+      "command": "python3 -B -m scripts.verify compact"
+    },
+    {
+      "workflow_id": "competing",
+      "command": "python3 -B -m scripts.verify competing"
+    },
+    {
+      "workflow_id": "checksum",
+      "command": "python3 -B -m scripts.verify checksum"
     }
   ]
 }

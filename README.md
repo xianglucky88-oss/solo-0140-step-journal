@@ -48,3 +48,22 @@ with TemporaryDirectory() as folder:
 | `TrainingRun.snapshot` | 保存跨 epoch 的排列、游标和随机状态 | 损坏的排列或不完整字段触发拒绝 |
 
 `python3 -B -m scripts.verify <workflow>` 可独立运行一个工作流。完整接口、数据契约和验证边界见 [PROJECT_SPEC.md](PROJECT_SPEC.md)。独立测试套件暂缓，仓库提供生产接口的有界工作流检查。
+
+### SQLite 分支检查点
+
+```python
+from stepjournal import LineageStore, TrainingConfig, TrainingRun
+from stepjournal.fixtures import regression_data
+
+data, config = regression_data(), TrainingConfig()
+run = TrainingRun(data, config)
+store = LineageStore("checkpoints.sqlite3", max_delta_depth=8)
+run.advance(4)
+revision = store.record("main", run, expected=store.head("main"))
+store.fork("main", "experiment", revision=revision)
+resumed = store.resume("experiment", data, config)
+resumed.advance(5)
+store.record("experiment", resumed, expected=revision)
+```
+
+读取和写入按分支可达祖先约束。提交校验数据与配置身份、完整快照摘要和期望头。差分比全量更小且父链深度符合限制时才使用差分。`materialize` 保留 revision 和摘要，可缩短后继重建链。`CheckpointStore` 仍可读写原检查点格式。

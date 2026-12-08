@@ -42,3 +42,11 @@
 | `trace` | `TrainingRun.snapshot` | 保存跨 epoch 的排列、游标和随机状态 | 损坏的排列或不完整字段触发拒绝 |
 
 每个工作流由 `.project-runtime.json` 中的命令以实际公开接口执行，并输出结构化观察值。`compileall` 检查字节码构建。独立测试套件暂缓。
+
+## 分支 CAS、差分重建与检查点物化
+
+- `LineageStore.record` 执行受限深度差分续训。重建状态等同原快照，达到深度门槛改为全量。边界为过期头不能推进。
+- `LineageStore.fork` 执行从历史检查点分叉。结果等同连续训练，原分支头不移动。边界为拒绝读取非本分支祖先。
+- `LineageStore.materialize` 执行共享祖先物化。分支指针和后继内容保持一致。边界为损坏的祖先先拒绝重建。
+- `LineageStore.record` 执行并发检查点提交。仅一个写者推进分支。边界为陈旧写者收到 HeadChanged。
+- `LineageStore.resume` 执行差分链错误定位。失败可定位且早期祖先仍可恢复。边界为拒绝静默恢复损坏内容。

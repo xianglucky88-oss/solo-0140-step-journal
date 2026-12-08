@@ -70,6 +70,15 @@
         "stepjournal/json_codec.py",
         "stepjournal/wire_fields.py"
       ]
+    },
+    {
+      "id": "lineage",
+      "responsibility": "分支 CAS、差分重建与检查点物化",
+      "paths": [
+        "stepjournal/lineage.py",
+        "stepjournal/lineage_read.py",
+        "stepjournal/snapshots_delta.py"
+      ]
     }
   ],
   "workflows": [
@@ -161,6 +170,91 @@
       "success": "保存跨 epoch 的排列、游标和随机状态",
       "failure": "损坏的排列或不完整字段触发拒绝",
       "verification": "python3 -B -m scripts.verify trace"
+    },
+    {
+      "id": "chain",
+      "name": "受限深度差分续训",
+      "entry": "LineageStore.record",
+      "module_ids": [
+        "lineage",
+        "runtime",
+        "persistence"
+      ],
+      "steps": [
+        "保存部分累积窗口并计算新旧快照差异",
+        "重建状态等同原快照，达到深度门槛改为全量"
+      ],
+      "success": "重建状态等同原快照，达到深度门槛改为全量",
+      "failure": "过期头不能推进",
+      "verification": "python3 -B -m scripts.verify chain"
+    },
+    {
+      "id": "fork",
+      "name": "从历史检查点分叉",
+      "entry": "LineageStore.fork",
+      "module_ids": [
+        "lineage",
+        "runtime",
+        "sampling"
+      ],
+      "steps": [
+        "从祖先创建新分支并继续训练",
+        "结果等同连续训练，原分支头不移动"
+      ],
+      "success": "结果等同连续训练，原分支头不移动",
+      "failure": "拒绝读取非本分支祖先",
+      "verification": "python3 -B -m scripts.verify fork"
+    },
+    {
+      "id": "compact",
+      "name": "共享祖先物化",
+      "entry": "LineageStore.materialize",
+      "module_ids": [
+        "lineage",
+        "runtime",
+        "verification"
+      ],
+      "steps": [
+        "完整还原差分并原子更换存储形式",
+        "分支指针和后继内容保持一致"
+      ],
+      "success": "分支指针和后继内容保持一致",
+      "failure": "损坏的祖先先拒绝重建",
+      "verification": "python3 -B -m scripts.verify compact"
+    },
+    {
+      "id": "competing",
+      "name": "并发检查点提交",
+      "entry": "LineageStore.record",
+      "module_ids": [
+        "lineage",
+        "runtime",
+        "persistence"
+      ],
+      "steps": [
+        "两个写者以同一 head 提交",
+        "仅一个写者推进分支"
+      ],
+      "success": "仅一个写者推进分支",
+      "failure": "陈旧写者收到 HeadChanged",
+      "verification": "python3 -B -m scripts.verify competing"
+    },
+    {
+      "id": "checksum",
+      "name": "差分链错误定位",
+      "entry": "LineageStore.resume",
+      "module_ids": [
+        "lineage",
+        "persistence",
+        "verification"
+      ],
+      "steps": [
+        "损坏检查点摘要后读取",
+        "失败可定位且早期祖先仍可恢复"
+      ],
+      "success": "失败可定位且早期祖先仍可恢复",
+      "failure": "拒绝静默恢复损坏内容",
+      "verification": "python3 -B -m scripts.verify checksum"
     }
   ],
   "complexity": {
@@ -169,7 +263,12 @@
       "跨检查点续跑",
       "有序检查点回退",
       "原子发布与历史保留",
-      "可重放采样与余量快照"
+      "可重放采样与余量快照",
+      "受限深度差分续训",
+      "从历史检查点分叉",
+      "共享祖先物化",
+      "并发检查点提交",
+      "差分链错误定位"
     ]
   }
 }
