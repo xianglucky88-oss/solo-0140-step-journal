@@ -50,3 +50,45 @@
 - `LineageStore.materialize` 执行共享祖先物化。分支指针和后继内容保持一致。边界为损坏的祖先先拒绝重建。
 - `LineageStore.record` 执行并发检查点提交。仅一个写者推进分支。边界为陈旧写者收到 HeadChanged。
 - `LineageStore.resume` 执行差分链错误定位。失败可定位且早期祖先仍可恢复。边界为拒绝静默恢复损坏内容。
+
+## 分端预测批次
+
+### 使用者与输入
+
+给一台设备的一条观测来自多个采集端、而回归预测只接收完整特征的场景使用。输入为已注册检查点的线性模型（权重与偏置）、批次的采集端归属，以及各端独立提交的部分点积与特征承诺。
+
+### 核心实体
+
+- 内容寻址模型（SHA-256 模型 id，不可变）
+- 预测批次（绑定单个 model_id，open/closed）
+- 采集端提交（partial_sum、roles、digests）
+- 特征承诺与冲突记录
+- 观测结果（predicted / missing_data / data_conflict）
+
+### 行为与边界
+
+- 原始特征留在采集端。`CollectionEndpoint.build_submission` 仅输出本地部分点积与每项特征的 SHA-256 承诺，禁止携带 features/values/raw 字段。
+- 固定 owner 模式要求 owner 映射完整划分模型特征；动态模式允许先到先得的 owner 声明，重叠声明记 `ownership_overlap`。verify 角色只交叉校验承诺，不进入部分和。
+- 同一观测同一特征的承诺不一致（跨端或同端改值）持久化为冲突，拒绝该次提交但保留先前有效数据；相同载荷重放幂等。
+- 批次结束按实际收到的 owner 承诺判定缺失，按冲突表判定冲突，其余以 `math.fsum` 聚合各端部分和加偏置给出预测。
+- 所有状态写入 SQLite（WAL、显式事务、SAVEPOINT 隔离无效提交）。重启后开放批次可续交，关闭批次结果按观测编号查询。
+- 批次创建后固定 model_id；注册新模型不删除旧模型，在途与已关闭批次持续使用原检查点。`register_snapshot` 可直接接入 Step Journal 检查点。
+- 精度边界：每观测至多 64 项特征、特征与模型参数绝对值均不超过 10，分端结果与同检查点完整特征预测的绝对误差不超过 1e-9。
+
+### 职责
+
+- `split.commitments` 负责数值规范化与特征承诺。
+- `split.registry` 负责内容寻址模型的注册与读取。
+- `split.endpoint` 负责采集端本地部分和、承诺与隐私自检。
+- `split.store` 负责批次事务、提交、冲突、关闭与查询的持久化。
+- `split.service` 负责 HTTP 路由、错误状态码与远程客户端。
+
+### 工作流与验证
+
+| ID | 接口 | 成功结果 | 拒绝或边界 |
+| --- | --- | --- | --- |
+| `accuracy` | `SplitPredictionService.close_batch` | 1–64 维、1–4 端共 168 轮，最大绝对误差 ≤ 1e-9 | 非有限数值、越界索引被拒绝 |
+| `states` | `close_batch` / `get_result` | 同批区分 predicted、missing_data、data_conflict | 改值重交抛 `BatchConflict` 并持久化 |
+| `restart` | 重建 `SplitPredictionService` | 在途批次续交完成，结果跨实例可查 | 关闭批次拒绝新提交 |
+| `pin` | `create_batch` / `register` | 新检查点发布后批次仍用原 model_id | 未注册模型 id 拒绝建批 |
+| `http` | `SplitPredictionServer` / `RemoteSplitService` | JSON 往返、幂等重放、重启续交 | 409 冲突、404 未知、400 坏载荷 |

@@ -79,6 +79,21 @@
         "stepjournal/lineage_read.py",
         "stepjournal/snapshots_delta.py"
       ]
+    },
+    {
+      "id": "split",
+      "responsibility": "分端预测批次：特征承诺、内容寻址模型、采集端部分和、SQLite 批次协调与 HTTP 服务",
+      "paths": [
+        "stepjournal/split/__init__.py",
+        "stepjournal/split/commitments.py",
+        "stepjournal/split/exceptions.py",
+        "stepjournal/split/registry.py",
+        "stepjournal/split/endpoint.py",
+        "stepjournal/split/store.py",
+        "stepjournal/split/service.py",
+        "scripts/split_verify.py",
+        "scripts/split_serve.py"
+      ]
     }
   ],
   "workflows": [
@@ -255,6 +270,83 @@
       "success": "失败可定位且早期祖先仍可恢复",
       "failure": "拒绝静默恢复损坏内容",
       "verification": "python3 -B -m scripts.verify checksum"
+    },
+    {
+      "id": "split_accuracy",
+      "name": "分端聚合精度",
+      "entry": "SplitPredictionService.close_batch",
+      "module_ids": [
+        "split"
+      ],
+      "steps": [
+        "各采集端提交部分点积与特征承诺",
+        "关闭批次并与完整特征预测对照"
+      ],
+      "success": "1-64 维、1-4 端共 168 轮最大绝对误差不超过 1e-9",
+      "failure": "非有限数值或越界索引被拒绝",
+      "verification": "python3 -B -m scripts.split_verify accuracy"
+    },
+    {
+      "id": "split_states",
+      "name": "预测缺数冲突三态",
+      "entry": "SplitPredictionService.close_batch",
+      "module_ids": [
+        "split"
+      ],
+      "steps": [
+        "构造完整、缺特征和承诺冲突三类观测",
+        "关闭批次并按观测查询结果"
+      ],
+      "success": "同批区分 predicted、missing_data、data_conflict 并列出缺失/冲突特征",
+      "failure": "改值重交抛 BatchConflict 且冲突持久化",
+      "verification": "python3 -B -m scripts.split_verify states"
+    },
+    {
+      "id": "split_restart",
+      "name": "重启续交与结果查询",
+      "entry": "SplitPredictionService(batch_path)",
+      "module_ids": [
+        "split"
+      ],
+      "steps": [
+        "部分提交后丢弃服务实例",
+        "用同一 SQLite 文件重建服务并续交关闭"
+      ],
+      "success": "在途批次续交完成，已确认结果跨实例按观测编号可查",
+      "failure": "关闭批次拒绝新提交",
+      "verification": "python3 -B -m scripts.split_verify restart"
+    },
+    {
+      "id": "split_pin",
+      "name": "检查点固定与快照注册",
+      "entry": "ModelRegistry.register_snapshot",
+      "module_ids": [
+        "split",
+        "persistence",
+        "runtime"
+      ],
+      "steps": [
+        "建批后注册更新的模型",
+        "批次仍按原 model_id 预测并注册训练快照"
+      ],
+      "success": "新检查点不改变在途批次使用的模型",
+      "failure": "未注册模型 id 拒绝建批",
+      "verification": "python3 -B -m scripts.split_verify pin"
+    },
+    {
+      "id": "split_http",
+      "name": "HTTP 分端往返",
+      "entry": "SplitPredictionServer / RemoteSplitService",
+      "module_ids": [
+        "split"
+      ],
+      "steps": [
+        "经 HTTP 注册模型、建批、幂等提交",
+        "重启进程后续交并关闭"
+      ],
+      "success": "JSON 往返成功且持久化文件不含原始特征",
+      "failure": "409 冲突、404 未知、400 坏载荷",
+      "verification": "python3 -B -m scripts.split_verify http"
     }
   ],
   "complexity": {

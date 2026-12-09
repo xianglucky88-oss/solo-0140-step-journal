@@ -47,6 +47,26 @@
     {
       "workflow_id": "checksum",
       "command": "python3 -B -m scripts.verify checksum"
+    },
+    {
+      "workflow_id": "split_accuracy",
+      "command": "python3 -B -m scripts.split_verify accuracy"
+    },
+    {
+      "workflow_id": "split_states",
+      "command": "python3 -B -m scripts.split_verify states"
+    },
+    {
+      "workflow_id": "split_restart",
+      "command": "python3 -B -m scripts.split_verify restart"
+    },
+    {
+      "workflow_id": "split_pin",
+      "command": "python3 -B -m scripts.split_verify pin"
+    },
+    {
+      "workflow_id": "split_http",
+      "command": "python3 -B -m scripts.split_verify http"
     }
   ]
 }
