@@ -79,6 +79,15 @@
         "stepjournal/lineage_read.py",
         "stepjournal/snapshots_delta.py"
       ]
+    },
+    {
+      "id": "archive",
+      "responsibility": "训练封存、离线续跑与单次提交替换查询",
+      "paths": [
+        "stepjournal/journal.py",
+        "stepjournal/replay.py",
+        "stepjournal/archive.py"
+      ]
     }
   ],
   "workflows": [
@@ -255,6 +264,58 @@
       "success": "失败可定位且早期祖先仍可恢复",
       "failure": "拒绝静默恢复损坏内容",
       "verification": "python3 -B -m scripts.verify checksum"
+    },
+    {
+      "id": "seal",
+      "name": "训练封存与离线续跑",
+      "entry": "TrainingArchive.seal",
+      "module_ids": [
+        "archive",
+        "runtime",
+        "optimization",
+        "persistence"
+      ],
+      "steps": [
+        "记录每次提交消耗的有序样本与未完成窗口",
+        "封存为不依赖原数据源的自包含物并可离线恢复续跑"
+      ],
+      "success": "恢复后续跑形成的封存物与连续训练的封存物查询一致",
+      "failure": "记录无法重放模型状态或未提交窗口被当作提交时拒绝",
+      "verification": "python3 -B -m scripts.verify seal"
+    },
+    {
+      "id": "replace",
+      "name": "单次提交替换查询",
+      "entry": "TrainingArchive.replace",
+      "module_ids": [
+        "archive",
+        "training",
+        "optimization"
+      ],
+      "steps": [
+        "指定一次已完成提交和一批替换样本，空批表示取消该提交",
+        "沿用项目回归与动量行为重放到原训练最后一次实际提交"
+      ],
+      "success": "与仅作这一处替换的同配置训练结果一致，原末态保持不变",
+      "failure": "未提交窗口不能作为替换目标，特征宽度不符时拒绝",
+      "verification": "python3 -B -m scripts.verify replace"
+    },
+    {
+      "id": "reopen",
+      "name": "封存物持久化与多方案对照",
+      "entry": "TrainingArchive.open",
+      "module_ids": [
+        "archive",
+        "persistence",
+        "verification"
+      ],
+      "steps": [
+        "原子写入并重新打开封存物，运行多个替换方案",
+        "每个方案结果与查询顺序无关，损坏封存物被拒绝"
+      ],
+      "success": "重开后各方案结果与写入前完全一致",
+      "failure": "校验和或字段不一致时明确报错",
+      "verification": "python3 -B -m scripts.verify reopen"
     }
   ],
   "complexity": {
@@ -268,7 +329,10 @@
       "从历史检查点分叉",
       "共享祖先物化",
       "并发检查点提交",
-      "差分链错误定位"
+      "差分链错误定位",
+      "训练封存与离线续跑",
+      "单次提交替换查询",
+      "封存物持久化与多方案对照"
     ]
   }
 }

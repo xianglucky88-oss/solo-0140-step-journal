@@ -67,3 +67,37 @@ store.record("experiment", resumed, expected=revision)
 ```
 
 读取和写入按分支可达祖先约束。提交校验数据与配置身份、完整快照摘要和期望头。差分比全量更小且父链深度符合限制时才使用差分。`materialize` 保留 revision 和摘要，可缩短后继重建链。`CheckpointStore` 仍可读写原检查点格式。
+
+## 训练封存与替换查询
+
+一次提交是一个已闭合的累积窗口（累计满 `accumulation` 个小批并完成一次优化器更新）。`TrainingArchive` 把每次提交消耗的有序样本、配置和完整快照封存为自包含文件，原数据源离线后仍可独立打开、恢复和查询。
+
+```python
+from tempfile import TemporaryDirectory
+from stepjournal import Sample, TrainingArchive, TrainingConfig, TrainingRun
+from stepjournal.fixtures import regression_data
+
+data, config = regression_data(), TrainingConfig()
+run = TrainingRun(data, config)
+run.advance(15)                      # 5 次已完成提交
+archive = TrainingArchive.seal(run)
+with TemporaryDirectory() as folder:
+    path = archive.write(f'{folder}/training.archive.json')
+    reopened = TrainingArchive.open(path)           # 不再需要原始数据集
+
+    # 用原窗口样本替换，逐位复现原末态
+    assert reopened.replace(2, reopened.commits[2].samples).weights == reopened.original_result().weights
+    # 用数量不同的替换批；空批取消该次提交
+    alternative = reopened.replace(1, (Sample((1.0, 0.5), 1.2), Sample((-0.5, 2.0), -0.7)))
+    cancelled = reopened.replace(4, ())             # 返回最后一次提交前的权重、截距和动量
+```
+
+`replace(commit, samples)` 仅替换指定提交，其他提交的样本归属和顺序保持原样，沿用项目既有的梯度归一与动量行为，重放到原训练最后一次实际提交。查询无副作用、与查询顺序无关，封存物的原训练末态保持不变；未提交（未闭合）的窗口不能作为替换目标。未完成窗口可随封存物保存，`resume` 离线恢复后续跑，重新封存得到的查询结果与连续训练一致。
+
+| 入口 | 结果 | 边界 |
+| --- | --- | --- |
+| `TrainingArchive.seal` | 封存全部已完成提交和未完成窗口，重放校验模型状态 | 记录无法重现状态或没有已完成提交时拒绝 |
+| `TrainingArchive.replace` | 单次提交替换（含空批取消），与同配置对照训练一致 | 未提交窗口不可替换，特征宽度不符时拒绝 |
+| `TrainingArchive.open` / `resume` | 离线重开并恢复可续跑训练 | 校验和、版本或字段不一致时明确报错 |
+
+`python3 -B -m scripts.verify seal|replace|reopen` 运行对应工作流检查。

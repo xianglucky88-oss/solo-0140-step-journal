@@ -6,9 +6,11 @@ from unittest import TestCase
 from dataclasses import asdict
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from stepjournal import CheckpointStore, Dataset, TrainingConfig, TrainingRun, UnavailableCheckpoint
+from stepjournal import CheckpointStore, CommitRecord, Dataset, ReplacementResult, Sample, TrainingArchive, TrainingConfig, TrainingRun, UnavailableCheckpoint
 from stepjournal.fixtures import regression_data
 from stepjournal.json_codec import encode
+from stepjournal.replay import apply_cancellation, apply_replacement, initial_state, replacement_pattern
+from stepjournal.update import process_batch
 
 
 def update():
@@ -200,9 +202,153 @@ def corrupt_delta():
         return {'bad_revision': incremental, 'intact_ancestor': initial}
 
 
+def _streamed_dataset(base_rows, config, commits):
+    """Run the deterministic sampler to learn which dataset positions each commit consumes."""
+    run = TrainingRun(Dataset(base_rows), config)
+    grouped, current = [], []
+    for _ in range(commits * config.accumulation):
+        run.advance(1)
+        current.append(run.last_batch_indices)
+        if run.state.pending.batches == 0:
+            grouped.append(current)
+            current = []
+    assert len(grouped) == commits
+    return grouped
+
+
+def _ground_truth(base_rows, config, grouped, target, replacement):
+    """An independent reference replay that swaps exactly one commit's sample stream."""
+    width = len(base_rows[0].features)
+    state = initial_state(width)
+    for position, groups in enumerate(grouped):
+        if position != target:
+            for group in groups:
+                state = process_batch(state, [base_rows[i] for i in group], config)
+        elif not replacement:
+            state = apply_cancellation(state, width)
+        else:
+            window_sizes = [len(group) for group in groups]
+            if len(replacement) != sum(window_sizes):
+                from stepjournal.journal import WindowRecord
+
+                window = WindowRecord(tuple(tuple(base_rows[i] for i in group) for group in groups))
+                window_sizes = replacement_pattern(window, len(replacement), config.batch_size)
+            state = apply_replacement(state, tuple(replacement), window_sizes, config)
+    return state
+
+
+def _archive_rows(count=9, seed=11):
+    coordinates = [(float(k), float(count - k)) for k in range(count)]
+    return tuple(Sample((x, y), 2 * x - 0.4 * y + 0.5) for x, y in coordinates), TrainingConfig(
+        seed=seed, batch_size=3, accumulation=3)
+
+
+def seal_workflow():
+    """Seal completed commits and an unfinished window; reopen and resume fully offline."""
+    rows, config = _archive_rows()
+    data = Dataset(rows)
+    continuous = TrainingRun(data, config)
+    continuous.advance(9)
+    partial = TrainingRun(data, config)
+    partial.advance(8)  # two full commits plus two mini-batches of an unfinished window
+    assert partial.journal.commit_count == 2 and len(partial.journal.active) == 2
+    archive = TrainingArchive.seal(partial)
+    assert archive.commit_count == 2 and isinstance(archive.commits[0], CommitRecord)
+    assert archive.original_result().commit == 1
+    with TemporaryDirectory() as directory:
+        path = archive.write(Path(directory) / 'training.archive.json')
+        reopened = TrainingArchive.open(path)
+        assert reopened.config == config and reopened.width == data.width
+        resumed = reopened.resume()  # no original dataset available at this point
+        assert resumed.journal.commit_count == 2 and len(resumed.journal.active) == 2
+        assert resumed.state == partial.state and resumed.order == partial.order
+        finished = TrainingRun.resume(data, config, reopened.document()['body']['snapshot'])
+        finished.advance(1)
+        assert finished.state.weights == continuous.state.weights
+        assert finished.state.velocity == continuous.state.velocity
+        # re-sealing the continued run yields the same queries as sealing the continuous run
+        late, fresh = TrainingArchive.seal(finished), TrainingArchive.seal(continuous)
+        probe = tuple(Sample((0.1 * k, -0.2 * k), 0.3 * k) for k in range(1, 10))
+        assert late.replace(1, probe) == fresh.replace(1, probe)
+    return {'commits': archive.commit_count, 'active_mini_batches': len(partial.journal.active),
+            'offline_resume': True, 'continued_query_matches_continuous': True}
+
+
+def replace_workflow():
+    """Replacement queries match an independent same-configuration replay and stay side-effect free."""
+    rows, config = _archive_rows()
+    data = Dataset(rows)
+    run = TrainingRun(data, config)
+    run.advance(9)  # three disjoint-in-time commits
+    archive = TrainingArchive.seal(run)
+    grouped = _streamed_dataset(rows, config, archive.commit_count)
+    baseline = archive.original_result()
+    with TestCase().assertRaises(ValueError):
+        archive.replace(archive.commit_count, ())  # the unfinished/never-committed window is not a target
+    for target in range(archive.commit_count):
+        equal_count = tuple(Sample((0.05 * k, -0.1 * k), 0.2 * k)
+                            for k in range(1, archive.commits[target].sample_count + 1))
+        different_count = tuple(Sample((1.0, 0.0), float(k)) for k in range(4))
+        for replacement in (equal_count, different_count, ()):
+            expected = _ground_truth(rows, config, grouped, target, replacement)
+            observed = archive.replace(target, replacement)
+            assert isinstance(observed, ReplacementResult)
+            assert observed.weights == expected.weights[:-1]
+            assert observed.intercept == expected.weights[-1]
+            assert observed.momentum == expected.velocity
+            assert observed.cancelled == (not replacement)
+        # the original window samples must reproduce the original final state exactly
+        original = archive.replace(target, archive.commits[target].samples)
+        assert (original.weights, original.intercept, original.momentum) == (
+            baseline.weights, baseline.intercept, baseline.momentum)
+    # cancelling the last commit returns the state immediately before it
+    pre_last = _ground_truth(rows, config, grouped, archive.commit_count - 1, ())
+    cancelled_last = archive.replace(archive.commit_count - 1, ())
+    assert (cancelled_last.weights, cancelled_last.intercept, cancelled_last.momentum) == (
+        pre_last.weights[:-1], pre_last.weights[-1], pre_last.velocity)
+    # query order is irrelevant and the archive's recorded final state never moves
+    scheme_a = archive.replace(0, tuple(Sample((0.0, 0.0), float(k)) for k in range(2)))
+    scheme_b = archive.replace(2, ())
+    scheme_c = archive.replace(1, tuple(Sample((1.0, 1.0), 0.5) for _ in range(5)))
+    again = (archive.replace(0, tuple(Sample((0.0, 0.0), float(k)) for k in range(2))),
+             archive.replace(2, ()), archive.replace(1, tuple(Sample((1.0, 1.0), 0.5) for _ in range(5))))
+    assert again == (scheme_a, scheme_b, scheme_c)
+    assert archive.original_result() == baseline
+    wrong_width = (Sample((1.0,), 0.2),)
+    with TestCase().assertRaises(ValueError):
+        archive.replace(0, wrong_width)
+    return {'commits': archive.commit_count, 'schemes_checked': 3, 'order_independent': True,
+            'final_state_immutable': True, 'last_cancel_matches_pre_commit': True}
+
+
+def reopen_workflow():
+    """Archives persist offline, detect damage and answer every scheme identically after reopening."""
+    rows, config = _archive_rows()
+    run = TrainingRun(Dataset(rows), config)
+    run.advance(9)
+    archive = TrainingArchive.seal(run)
+    schemes = [(0, ()), (1, tuple(Sample((0.2 * k, -k), 0.1 * k) for k in range(1, 7))),
+               (2, tuple(Sample((1.0, -1.0), 0.9) for _ in range(2)))]
+    before = tuple(archive.document() for _ in range(1))
+    expected = tuple(archive.replace(commit, samples).document() for commit, samples in schemes)
+    with TemporaryDirectory() as directory:
+        path = archive.write(Path(directory) / 'sealed.archive.json')
+        reopened = TrainingArchive.open(path)
+        observed = tuple(reopened.replace(commit, samples).document() for commit, samples in schemes)
+        assert observed == expected
+        raw = path.read_bytes()
+        tampered = Path(directory) / 'tampered.archive.json'
+        tampered.write_bytes(raw.replace(b'"seed":11', b'"seed":12', 1))
+        with TestCase().assertRaises(ValueError):
+            TrainingArchive.open(tampered)
+    assert archive.document() == before[0]
+    return {'persisted_schemes': len(schemes), 'reopen_identical': True, 'tamper_rejected': True}
+
+
 WORKFLOWS = {'update': update, 'resume': resume, 'recover': recover, 'retain': retain, 'trace': trace}
 WORKFLOWS.update(chain=checkpoint_chain, fork=independent_branch, compact=compact_checkpoint,
-                 competing=competing_writers, checksum=corrupt_delta)
+                 competing=competing_writers, checksum=corrupt_delta,
+                 seal=seal_workflow, replace=replace_workflow, reopen=reopen_workflow)
 
 
 if __name__ == '__main__':

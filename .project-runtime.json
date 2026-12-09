@@ -47,6 +47,18 @@
     {
       "workflow_id": "checksum",
       "command": "python3 -B -m scripts.verify checksum"
+    },
+    {
+      "workflow_id": "seal",
+      "command": "python3 -B -m scripts.verify seal"
+    },
+    {
+      "workflow_id": "replace",
+      "command": "python3 -B -m scripts.verify replace"
+    },
+    {
+      "workflow_id": "reopen",
+      "command": "python3 -B -m scripts.verify reopen"
     }
   ]
 }
