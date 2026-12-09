@@ -79,6 +79,18 @@
         "stepjournal/lineage_read.py",
         "stepjournal/snapshots_delta.py"
       ]
+    },
+    {
+      "id": "slimming",
+      "responsibility": "恢复读取上限规划、至多十二版本的最优载荷保留、共享去重、原子瘦身发布与历史版本续跑边界",
+      "paths": [
+        "stepjournal/slimming.py",
+        "stepjournal/slim.py",
+        "stepjournal/slimming_plan.py",
+        "stepjournal/slimming_store.py",
+        "scripts/test_slim.py",
+        "tests/test_slim.py"
+      ]
     }
   ],
   "workflows": [
@@ -255,6 +267,26 @@
       "success": "失败可定位且早期祖先仍可恢复",
       "failure": "拒绝静默恢复损坏内容",
       "verification": "python3 -B -m scripts.verify checksum"
+    },
+    {
+      "id": "slim",
+      "name": "一次设定读取上限与必续版本的最优瘦身",
+      "entry": "LineageStore.slim",
+      "module_ids": [
+        "slimming",
+        "lineage",
+        "persistence",
+        "verification"
+      ],
+      "steps": [
+        "设定每次恢复最多读取的载荷份数与必须可续跑的版本，所有分支头自动保护",
+        "在至多十二个版本的全部合法表示中选取实际载荷总字节最小者，共享载荷计一次",
+        "瘦身后保留版本精确恢复游标、未提交梯度、动量与参数，仅历史版本明确无法续跑",
+        "每份保留差分制品可在原深度上限内由保留祖先载荷恢复，整体原子生效"
+      ],
+      "success": "读取份数不超过上限，保护版本全部精确续跑，载荷总字节全局最小",
+      "failure": "损坏源拒绝发布；历史-only 版本抛出 RevisionNotResumable；并发提交后头不引用缺失载荷",
+      "verification": "python3 -B -m scripts.verify slim"
     }
   ],
   "complexity": {
@@ -268,7 +300,8 @@
       "从历史检查点分叉",
       "共享祖先物化",
       "并发检查点提交",
-      "差分链错误定位"
+      "差分链错误定位",
+      "读取上限约束的最优载荷瘦身"
     ]
   }
 }

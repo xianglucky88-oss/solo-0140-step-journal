@@ -50,3 +50,14 @@
 - `LineageStore.materialize` 执行共享祖先物化。分支指针和后继内容保持一致。边界为损坏的祖先先拒绝重建。
 - `LineageStore.record` 执行并发检查点提交。仅一个写者推进分支。边界为陈旧写者收到 HeadChanged。
 - `LineageStore.resume` 执行差分链错误定位。失败可定位且早期祖先仍可恢复。边界为拒绝静默恢复损坏内容。
+
+## 库瘦身、恢复读取上限与最优载荷保留
+
+- `LineageStore.slim(max_reads, required=...)`（等价入口 `stepjournal.slimming.slim_library`、`plan_slimming`、`LineageStore.plan_slim`）一次设定每次恢复最多实际读取的载荷份数 `max_reads` 与必须可续跑的版本 `required`（接受版本号或分支名）；所有分支头自动加入受保护集合。默认在源库旁原子发布新的瘦身库（`<db>.slim`），源库的完整与差分制品原样保留、仍可经 `LineageStore` 读写；`in_place=True` 时在单个 `BEGIN IMMEDIATE` 事务内整体改写并校验，失败回滚。
+- 每个版本在瘦身表示中三选一：`history`（仅保留版本号、父关系、kind、digest 等元数据，载荷移除）、`original`（保留原完整/差分制品字节与格式）、`materialized`（由源链重建为完整快照作为短恢复锚点）。恢复目标沿父链读取制品，直到第一个完整类锚点；读取计数恰为实际解码的制品份数，`SlimmedLineageStore.resume_report` 与 `on_read` 回调给出实测读数。
+- 受保护版本必须可精确恢复样本游标、未提交梯度、动量与当前参数（重建后逐字段通过既有 digest 与身份校验），且实测读取份数不超过 `max_reads`；仅保留历史的版本在恢复时抛出 `RevisionNotResumable`（`InvalidLineage` 子类，带 `revision`/`reason`），经原生 `LineageStore` 读取同样得到明确的 `InvalidLineage`。
+- 瘦身后仍保留的每份差分制品（`form='original'` 且原 kind 为 delta）必须能用本库保留的祖先载荷重建，且差分步数不超过建库时的原深度上限 `max_delta_depth`；完整制品自包含。
+- 整库字节按各份保留载荷的实际字节计，内容相同的共享载荷（如分叉后确定性产生的相同差分）去重计一次；`SlimPlan.payload_bytes` 为去重总额，`per_revision_bytes` 为按版本求和，`SlimmedLineageStore.library_bytes()` 给出分份台账。
+- 版本数至多十二个时，规划器枚举全部合法形式分配（最多 3^12），`payload_bytes` 在所有合法表示中严格最小（`SlimPlan.optimal=True`）；更多版本走满足全部约束的确定性贪心构造。`scripts/test_slim.py` 用独立暴力预言机对随机图与真实十二版本库交叉验证最优性（274 项检查）。
+- 瘦身先在一致读快照上重建全部版本以检测损坏，再在临时库的单事务内写入并逐保护版本真重建校验，最后 `os.replace` 原子发布并 fsync 目录；损坏源不产生目标文件。并发提交期间发布的每个瘦身库都自洽，任何已发布分支头都不引用缺失载荷；与写者并发的重复瘦身由 `scripts/test_slim.py` 并发用例覆盖。
+- 验证入口：`python3 -B -m scripts.verify slim`（输出结构化观察 JSON）与 `python3 -B -m scripts.test_slim`（穷举/并发/原子性检查），`tests/test_slim.py` 提供 unittest 覆盖。

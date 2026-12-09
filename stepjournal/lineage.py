@@ -131,3 +131,52 @@ class LineageStore:
                 db.execute("UPDATE training_revision SET kind='full', payload=? WHERE revision=?",
                            (encode(snapshot), selected))
             return depth
+
+    def slim(self, *, max_reads=None, read_limit=None, max_payload_reads=None,
+             read_budget=None, max_artifacts=None, limit=None, max_read=None,
+             reads_limit=None, max_read_count=None, required=None, required_revisions=None,
+             must_resume=None, keep_revisions=None, resumable=None, protect=None,
+             protected_versions=None, keep=None, keep_versions=None, destination=None,
+             depth_limit=None, in_place=False):
+        """One-shot library slimming with a per-recovery payload-read cap.
+
+        Builds an optimal slimmed representation (a new database next to this
+        one by default) where every explicitly required revision and every
+        branch head stays resumable reading at most ``max_reads`` payload
+        artifacts per recovery.  Returns a :class:`~stepjournal.slimming.SlimmingResult`.
+        The source store is left untouched in copy mode.
+        """
+        from .slimming_store import slim_library
+        return slim_library(
+            self, destination=destination, max_reads=max_reads, read_limit=read_limit,
+            max_payload_reads=max_payload_reads, read_budget=read_budget,
+            max_artifacts=max_artifacts, limit=limit, max_read=max_read,
+            reads_limit=reads_limit, max_read_count=max_read_count, required=required,
+            required_revisions=required_revisions, must_resume=must_resume,
+            keep_revisions=keep_revisions, resumable=resumable, protect=protect,
+            protected_versions=protected_versions, keep=keep, keep_versions=keep_versions,
+            depth_limit=depth_limit, in_place=in_place)
+
+    def plan_slim(self, *, max_reads=None, read_limit=None, max_payload_reads=None,
+                  read_budget=None, max_artifacts=None, limit=None, max_read=None,
+                  reads_limit=None, max_read_count=None, required=None,
+                  required_revisions=None, must_resume=None, keep_revisions=None,
+                  resumable=None, protect=None, protected_versions=None, keep=None,
+                  keep_versions=None, depth_limit=None):
+        """Compute the optimal slimming plan without writing any database."""
+        from .slimming_store import plan_library_slim
+        return plan_library_slim(
+            self, max_reads=max_reads, read_limit=read_limit,
+            max_payload_reads=max_payload_reads, read_budget=read_budget,
+            max_artifacts=max_artifacts, limit=limit, max_read=max_read,
+            reads_limit=reads_limit, max_read_count=max_read_count, required=required,
+            required_revisions=required_revisions, must_resume=must_resume,
+            keep_revisions=keep_revisions, resumable=resumable, protect=protect,
+            protected_versions=protected_versions, keep=keep, keep_versions=keep_versions,
+            depth_limit=depth_limit)
+
+    # Alternative vocabulary aliases.
+    slim_down = slim
+    slim_library = slim
+    compact_library = slim
+    prune_library = slim

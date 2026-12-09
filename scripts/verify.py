@@ -6,7 +6,7 @@ from unittest import TestCase
 from dataclasses import asdict
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from stepjournal import CheckpointStore, Dataset, TrainingConfig, TrainingRun, UnavailableCheckpoint
+from stepjournal import CheckpointStore, Dataset, LineageStore, TrainingConfig, TrainingRun, UnavailableCheckpoint
 from stepjournal.fixtures import regression_data
 from stepjournal.json_codec import encode
 
@@ -200,9 +200,153 @@ def corrupt_delta():
         return {'bad_revision': incremental, 'intact_ancestor': initial}
 
 
+def _slim_oracle_minimum(graph, max_reads, protected):
+    """Independent exhaustive minimum over history/original/materialized forms."""
+    from itertools import product
+
+    revs = sorted(graph.nodes)
+
+    def options(rev):
+        node = graph.nodes[rev]
+        return ('history', 'original') if node.kind == 'full' else (
+            'history', 'original', 'materialized')
+
+    def recover(forms, target):
+        reads = deltas = 0
+        cur = target
+        while cur is not None:
+            node = graph.nodes[cur]
+            form = forms[cur]
+            if form == 'history':
+                return None
+            reads += 1
+            if form == 'materialized' or node.kind == 'full':
+                return reads, deltas
+            deltas += 1
+            cur = node.parent
+        return None
+
+    best = None
+    for choice in product(*(options(rev) for rev in revs)):
+        forms = dict(zip(revs, choice, strict=True))
+        legal = True
+        for target in protected:
+            got = recover(forms, target)
+            if got is None or got[0] > max_reads:
+                legal = False
+                break
+        if not legal:
+            continue
+        for rev, node in graph.nodes.items():
+            if node.kind != 'delta' or forms[rev] != 'original':
+                continue
+            got = recover(forms, rev)
+            if got is None or got[1] > graph.depth_limit:
+                legal = False
+                break
+        if not legal:
+            continue
+        contents = {}
+        for rev, form in forms.items():
+            if form == 'history':
+                continue
+            node = graph.nodes[rev]
+            raw = node.payload if form == 'original' else node.full_payload
+            contents[raw] = True
+        total = sum(len(raw) for raw in contents)
+        best = total if best is None else min(best, total)
+    return best
+
+
+def slim_library_workflow():
+    from stepjournal import RevisionNotResumable
+    from stepjournal.slimming_plan import load_library_graph
+
+    with TemporaryDirectory() as directory:
+        data, config = regression_data(), TrainingConfig()
+        store = LineageStore(Path(directory) / 'slim.sqlite3', max_delta_depth=4)
+        run = TrainingRun(data, config)
+        run.advance(4)
+        first = store.record('main', run, expected=None)
+        run.advance(1)
+        middle = store.record('main', run, expected=first)
+        run.advance(1)
+        head_main = store.record('main', run, expected=middle)
+        store.fork('main', 'experiment', revision=middle)
+        forked = store.resume('experiment', data, config)
+        forked.advance(1)
+        head_branch = store.record('experiment', forked, expected=middle)
+
+        graph = load_library_graph(store)
+        assert len(graph.nodes) <= 12
+        budget = 2
+        result = store.slim(max_reads=budget, required=[middle])
+        plan = result.plan
+        slim = result.store
+        assert plan.optimal
+        oracle = _slim_oracle_minimum(graph, budget, plan.protected)
+        assert plan.payload_bytes == oracle, (plan.payload_bytes, oracle)
+
+        main_report = slim.resume_report('main', data, config)
+        branch_report = slim.resume_report('experiment', data, config)
+        middle_report = slim.resume_report('main', data, config, revision=middle)
+        assert main_report.within_limit and branch_report.within_limit and middle_report.within_limit
+        assert main_report.reads == plan.read_counts[head_main]
+        assert branch_report.reads == plan.read_counts[head_branch]
+        assert middle_report.reads == plan.read_counts[middle]
+
+        continuous = TrainingRun(data, config)
+        continuous.advance(6)
+        assert main_report.run.snapshot() == continuous.snapshot()
+        assert branch_report.run.snapshot() == continuous.snapshot()
+        assert middle_report.run.snapshot() == store.resume(
+            'main', data, config, revision=middle).snapshot()
+
+        dropped = list(plan.history_only)
+        assert dropped, 'the optimum drops at least one history-only payload'
+        for revision in dropped:
+            with TestCase().assertRaises(RevisionNotResumable):
+                slim.resume('main', data, config, revision=revision)
+
+        # The source library and its original full/delta artifacts stay readable.
+        assert store.resume('main', data, config).snapshot() == continuous.snapshot()
+        assert store.history('main')[0]['revision'] == head_main
+
+        accounting = slim.library_bytes()
+        assert accounting['payload_bytes'] == plan.payload_bytes
+        assert accounting['distinct_portions'] >= 1
+        shared = [portion for portion in plan.portions if len(portion.revisions) > 1]
+        assert any(set(portion.revisions) == {head_main, head_branch} or
+                   set(portion.revisions) >= {head_branch} for portion in shared)
+
+        # Metadata for every version remains queryable after slimming.
+        assert list(slim.versions()) == sorted(graph.nodes)
+        assert all(slim.revision_info(rev)['digest'] == graph.nodes[rev].digest
+                   for rev in graph.nodes)
+
+        return {
+            'versions': len(graph.nodes),
+            'read_limit': budget,
+            'required': [middle],
+            'protected': list(plan.protected),
+            'forms': {str(rev): form for rev, form in sorted(plan.forms.items())},
+            'read_counts': {str(rev): count for rev, count in sorted(plan.read_counts.items())},
+            'payload_bytes': plan.payload_bytes,
+            'oracle_minimum_bytes': oracle,
+            'per_revision_bytes': plan.per_revision_bytes,
+            'shared_saved_bytes': plan.shared_saved_bytes,
+            'distinct_portions': accounting['distinct_portions'],
+            'history_only': list(plan.history_only),
+            'actual_main_reads': main_report.reads,
+            'actual_branch_reads': branch_report.reads,
+            'resume_exact': True,
+            'source_still_readable': True,
+        }
+
+
 WORKFLOWS = {'update': update, 'resume': resume, 'recover': recover, 'retain': retain, 'trace': trace}
 WORKFLOWS.update(chain=checkpoint_chain, fork=independent_branch, compact=compact_checkpoint,
-                 competing=competing_writers, checksum=corrupt_delta)
+                 competing=competing_writers, checksum=corrupt_delta, slim=slim_library_workflow)
 
 
 if __name__ == '__main__':
