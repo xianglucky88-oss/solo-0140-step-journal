@@ -72,6 +72,26 @@
       ]
     },
     {
+      "id": "sparse",
+      "responsibility": "稀疏回归模式：仅按实际出现的特征存储权重、梯度与检查点，缺失坐标作零",
+      "paths": [
+        "stepjournal/sparse.py",
+        "stepjournal/sparse_data.py",
+        "stepjournal/sparse_config.py",
+        "stepjournal/sparse_accumulator.py",
+        "stepjournal/sparse_state.py",
+        "stepjournal/sparse_model.py",
+        "stepjournal/sparse_optimizer.py",
+        "stepjournal/sparse_update.py",
+        "stepjournal/sparse_engine.py",
+        "stepjournal/sparse_codec.py",
+        "stepjournal/sparse_identities.py",
+        "stepjournal/sparse_progress.py",
+        "stepjournal/sparse_restore.py",
+        "stepjournal/sparse_reference.py"
+      ]
+    },
+    {
       "id": "lineage",
       "responsibility": "分支 CAS、差分重建与检查点物化",
       "paths": [
@@ -172,6 +192,91 @@
       "verification": "python3 -B -m scripts.verify trace"
     },
     {
+      "id": "sparse_refit",
+      "name": "稀疏回归参考等价",
+      "entry": "SparseTrainingRun.advance",
+      "module_ids": [
+        "sparse",
+        "training",
+        "sampling",
+        "optimization",
+        "runtime"
+      ],
+      "steps": [
+        "对声明维度稀疏地训练并逐批与稠密参考对比",
+        "有效权重、计数及预测与稠密参考一致"
+      ],
+      "success": "有效权重、计数及预测与稠密参考一致",
+      "failure": "非有限梯度或缺失窗内样本时拒绝提交",
+      "verification": "python3 -B -m scripts.verify sparse_update"
+    },
+    {
+      "id": "sparse_restart",
+      "name": "稀疏窗口中途续跑",
+      "entry": "SparseTrainingRun.resume",
+      "module_ids": [
+        "sparse",
+        "runtime",
+        "persistence"
+      ],
+      "steps": [
+        "在未提交窗口时保存并恢复稀疏检查点",
+        "恢复后的预测及提交与连续训练一致"
+      ],
+      "success": "恢复后的预测及提交与连续训练一致",
+      "failure": "配置或数据身份变化时拒绝恢复",
+      "verification": "python3 -B -m scripts.verify sparse_resume"
+    },
+    {
+      "id": "sparse_dormant",
+      "name": "休眠坐标与 L1 收缩",
+      "entry": "stepjournal.sparse_optimizer.l1_step",
+      "module_ids": [
+        "sparse",
+        "optimization"
+      ],
+      "steps": [
+        "归零坐标后再次使用",
+        "历次已提交收缩的效果体现，旧值不恢复"
+      ],
+      "success": "历次已提交收缩的效果体现，旧值不恢复",
+      "failure": "截距被错误收缩",
+      "verification": "python3 -B -m scripts.verify sparse_dormant"
+    },
+    {
+      "id": "sparse_renumber",
+      "name": "等价重编号",
+      "entry": "SparseTrainingRun.advance",
+      "module_ids": [
+        "sparse",
+        "sampling"
+      ],
+      "steps": [
+        "整体平移特征坐标后比较结果",
+        "等价重编号保持结果"
+      ],
+      "success": "等价重编号保持结果",
+      "failure": "坐标顺序参与误差累加导致差异",
+      "verification": "python3 -B -m scripts.verify sparse_renumbering"
+    },
+    {
+      "id": "sparse_footprint",
+      "name": "稀疏检查点与峰值内存",
+      "entry": "CheckpointStore.save",
+      "module_ids": [
+        "sparse",
+        "persistence",
+        "runtime"
+      ],
+      "steps": [
+        "声明维度自 1e2 增至 1e8 并保存、恢复",
+        "检查点与峰值内存随声明维度次线性增长"
+      ],
+      "success": "检查点与峰值内存随声明维度次线性增长",
+      "failure": "检查点大小或峰值内存随声明维度线性增长",
+      "verification": "python3 -B -m scripts.verify sparse_footprint"
+    },
+    {
       "id": "chain",
       "name": "受限深度差分续训",
       "entry": "LineageStore.record",
@@ -264,6 +369,7 @@
       "有序检查点回退",
       "原子发布与历史保留",
       "可重放采样与余量快照",
+      "稀疏回归：缺失坐标作零、L1 近端收缩、窗口中途续跑",
       "受限深度差分续训",
       "从历史检查点分叉",
       "共享祖先物化",

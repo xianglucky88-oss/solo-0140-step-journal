@@ -49,6 +49,37 @@ with TemporaryDirectory() as folder:
 
 `python3 -B -m scripts.verify <workflow>` 可独立运行一个工作流。完整接口、数据契约和验证边界见 [PROJECT_SPEC.md](PROJECT_SPEC.md)。独立测试套件暂缓，仓库提供生产接口的有界工作流检查。
 
+### 稀疏回归模式（声明维度至一亿）
+
+高维稀疏样本只含少量非零坐标。稀疏模式把缺失坐标一律视为零，只按实际出现的特征存储
+权重、累积梯度与检查点，因此训练、预测、检查点保存与恢复的峰值内存和计算量随声明维度
+次线性增长；十二个特征时单份检查点约 7.5 KiB（上限 24 KiB）。
+
+```python
+from stepjournal import SparseConfig, SparseDataset, SparseSample, TrainingRun
+
+rows = [SparseSample({0: 1.0, 7: -2.0}, 2.5), SparseSample({3: 0.5}, -1.0)]
+data = SparseDataset(rows, dimension=100_000_000)
+config = SparseConfig(seed=19, batch_size=3, accumulation=3, learning_rate=0.04, l1=0.005)
+run = TrainingRun(data, config)          # 自动选择稀疏引擎
+print(run.advance(6))
+print(run.predict(rows[0]), run.effective_weights)
+```
+
+与稠密模式一致的部分：保留样本次序与洗牌、短批与跨 epoch 累积窗口，平方误差梯度按窗口
+实际样本数归一。与稠密模式不同、由需求规定的部分：
+
+- 每次提交不使用动量；
+- 按实际样本数归一后，每个特征权重接受同样配置强度的 L1 近端收缩
+  `w <- sign(w) * max(|w| - l1, 0)`，截距不收缩；
+- 已归零的坐标再次出现时只体现归零后已完成提交的效果，旧值不会复活；
+- 检查点可在窗口未提交时保存与恢复，恢复后的预测与提交与连续训练一致；
+- 旧稠密检查点格式不变，仍可原样读写。
+
+`python3 -B -m scripts.verify sparse_update|sparse_resume|sparse_dormant|sparse_renumbering|sparse_footprint`
+分别验证逐次提交的稠密参考一致（浮点绝对误差 ≤ 1e−9）、窗口中途续跑、休眠坐标与 L1 收缩、
+等价重编号，以及检查点大小与峰值内存的次线性增长。
+
 ### SQLite 分支检查点
 
 ```python

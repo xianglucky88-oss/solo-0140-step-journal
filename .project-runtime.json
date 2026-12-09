@@ -29,6 +29,26 @@
       "command": "python3 -B -m scripts.verify trace"
     },
     {
+      "workflow_id": "sparse_refit",
+      "command": "python3 -B -m scripts.verify sparse_update"
+    },
+    {
+      "workflow_id": "sparse_restart",
+      "command": "python3 -B -m scripts.verify sparse_resume"
+    },
+    {
+      "workflow_id": "sparse_dormant",
+      "command": "python3 -B -m scripts.verify sparse_dormant"
+    },
+    {
+      "workflow_id": "sparse_renumber",
+      "command": "python3 -B -m scripts.verify sparse_renumbering"
+    },
+    {
+      "workflow_id": "sparse_footprint",
+      "command": "python3 -B -m scripts.verify sparse_footprint"
+    },
+    {
       "workflow_id": "chain",
       "command": "python3 -B -m scripts.verify chain"
     },

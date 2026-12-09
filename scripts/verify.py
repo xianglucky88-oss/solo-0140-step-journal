@@ -9,6 +9,8 @@ from tempfile import TemporaryDirectory
 from stepjournal import CheckpointStore, Dataset, TrainingConfig, TrainingRun, UnavailableCheckpoint
 from stepjournal.fixtures import regression_data
 from stepjournal.json_codec import encode
+from stepjournal.sparse import SparseConfig, SparseDataset, SparseSample, SparseTrainingRun, feature_target
+from stepjournal.sparse_reference import reference_update
 
 
 def update():
@@ -200,9 +202,160 @@ def corrupt_delta():
         return {'bad_revision': incremental, 'intact_ancestor': initial}
 
 
+def sparse_fixture(dimension=10**8):
+    """A wide sparse dataset that reuses only a handful of coordinates."""
+    coordinates = ((-1, 1), (0, 1), (1, 0), (2, -1), (0, -1), (-2, 0), (1, 1))
+    rows = [SparseSample({i: float(x), i + 3: float(y)}, 2 * x - 0.4 * y + 0.5) for i, (x, y) in enumerate(coordinates)]
+    return SparseDataset(rows, dimension=dimension), SparseConfig(seed=19, batch_size=3, accumulation=3,
+                                                                 learning_rate=0.04, l1=0.05)
+
+
+def sparse_reference(rows, dimension, config, batches):
+    """Dense-vector reference replay with the same shuffle and window schedule."""
+    from random import Random
+
+    generator = Random(config.seed)
+    order = list(range(len(rows)))
+    generator.shuffle(order)
+    weights = [0.0] * dimension + [0.0]
+    pending = [0.0] * (dimension + 1)
+    position = window = examples = 0
+    committed = []
+    for _ in range(batches):
+        if position == len(order):
+            order = list(range(len(rows)))
+            generator.shuffle(order)
+            position = 0
+        end = min(position + config.batch_size, len(order))
+        batch = order[position:end]
+        position = end
+        window += 1
+        examples += len(batch)
+        for index in batch:
+            entries, target = feature_target(rows[index])
+            residual = weights[-1] + sum(weights[j] * x for j, x in entries) - target
+            for j, x in entries:
+                pending[j] += residual * x
+            pending[-1] += residual
+        if window == config.accumulation:
+            weights = reference_update(weights, pending, examples, config)
+            committed.append((list(weights), position, window))
+            pending = [0.0] * (dimension + 1)
+            window = examples = 0
+    return weights
+
+
+def sparse_update():
+    dimension = 64
+    rows = [SparseSample({i % 5: (i % 3) - 1.0, (i + 2) % 7: (i % 2) - 0.5}, (i % 4) - 1.5) for i in range(19)]
+    data, config = SparseDataset(rows, dimension=dimension), SparseConfig(seed=5, batch_size=3, accumulation=3,
+                                                                         learning_rate=0.03, l1=0.02)
+    run = SparseTrainingRun(data, config)
+    before = run.advance(0)
+    old = run.effective_weights
+    partial = run.advance(2)
+    assert run.effective_weights == old and partial.pending_examples == 6
+    after = run.advance(19)
+    reference = sparse_reference(rows, dimension, config, after.batches)
+    weights = run.effective_weights
+    error = max([abs(reference[j] - weights.get(j, 0.0)) for j in range(dimension)]
+                + [abs(reference[-1] - run.weights.intercept)])
+    assert error <= 1e-9
+    assert after.mse < before.mse
+    return {'pending_examples_before_update': 6, 'updates': after.updates, 'dense_reference_max_abs_error': error}
+
+
+def sparse_resume():
+    data, config = sparse_fixture()
+    continuous = SparseTrainingRun(data, config)
+    continuous.advance(23)
+    interrupted = SparseTrainingRun(data, config)
+    interrupted.advance(4)
+    with TemporaryDirectory() as directory:
+        store = CheckpointStore(directory)
+        store.save(interrupted)  # window still open: 1 committed, 1 pending batch
+        assert interrupted.state.pending.batches == 1 and interrupted.state.pending.examples
+        recovered = store.load()
+        restored = SparseTrainingRun.resume(data, config, recovered.snapshot)
+        assert restored.state == interrupted.state
+        restored.advance(19)
+        assert encode(restored.snapshot()) == encode(continuous.snapshot())
+        assert all(abs(restored.predict(row) - continuous.predict(row)) <= 1e-9 for row in data.samples)
+        with TestCase().assertRaises(ValueError):
+            SparseTrainingRun.resume(data, SparseConfig(l1=0.06), recovered.snapshot)
+    return {'resumed_at': recovered.sequence, 'identical_snapshot': True, 'mid_window': True}
+
+
+def sparse_dormant():
+    from stepjournal.sparse_data import SparseWeights
+    from stepjournal.sparse_optimizer import l1_step
+
+    config = SparseConfig(learning_rate=0.01, l1=0.005)
+    # Coordinate 4 is trained, then has no derivative for a whole commit while
+    # its weight is below the shrink threshold: it must latch at exactly zero.
+    weights = SparseWeights({4: 0.003}, intercept=1.0, dimension=10**8)
+    weights = l1_step(weights, {4: 0.0}, 1, config)
+    assert 4 not in weights and weights.intercept == 1.0
+    # Reusing it later only reflects deltas from commits completed after it
+    # went dormant; the old value is not resurrected.
+    weights = l1_step(weights, {4: -1.0}, 1, config)
+    assert abs(weights[4] - 0.005) <= 1e-12
+    # The intercept is never shrunk and dormant coordinates it touches stay zero.
+    assert weights.intercept == 1.0
+    return {'dormant_coordinate': 4, 'weight_after_reuse': weights[4], 'intercept': weights.intercept,
+            'l1_strength': config.l1}
+
+
+def sparse_renumbering():
+    from stepjournal.sparse_identities import sparse_data_identity
+
+    def build(offset, dimension):
+        rows = [SparseSample({offset + i: 2.0, offset + i + 5: -1.0}, 1.0) for i in range(6)]
+        return SparseDataset(rows, dimension=dimension)
+
+    low = SparseTrainingRun(build(100, 10**8), SparseConfig(seed=1))
+    high = SparseTrainingRun(build(5000, 10**8), SparseConfig(seed=1))
+    low.advance(8)
+    high.advance(8)
+    shifted = {index - 4900: value for index, value in high.effective_weights.items()}
+    assert low.effective_weights == shifted and low.weights.intercept == high.weights.intercept
+    assert sparse_data_identity(build(100, 10**8)) != sparse_data_identity(build(5000, 10**8))
+    return {'renumbered_weights_match': True, 'identity_distinguishes_coordinates': True}
+
+
+def sparse_footprint():
+    import tracemalloc
+
+    def build(dimension):
+        rows = [SparseSample({i % 12: float(i + 1)}, float(i % 3)) for i in range(30)]
+        return SparseDataset(rows, dimension=dimension)
+
+    sizes = {}
+    checkpoints = {}
+    for dimension in (10**2, 10**6, 10**8):
+        data, config = build(dimension), SparseConfig(l1=0.01)
+        tracemalloc.start()
+        run = SparseTrainingRun(data, config)
+        run.advance(6)
+        with TemporaryDirectory() as directory:
+            store = CheckpointStore(directory)
+            path = store.save(run)
+            checkpoints[dimension] = path.stat().st_size
+            restored = SparseTrainingRun.resume(data, config, store.load().snapshot)
+            restored.advance(6)
+        _, peak = tracemalloc.get_traced_memory()
+        tracemalloc.stop()
+        sizes[dimension] = peak
+    assert max(sizes.values()) / min(sizes.values()) < 1.5, sizes
+    assert max(checkpoints.values()) < 24 * 1024
+    return {'peak_bytes': sizes, 'checkpoint_bytes': checkpoints}
+
+
 WORKFLOWS = {'update': update, 'resume': resume, 'recover': recover, 'retain': retain, 'trace': trace}
 WORKFLOWS.update(chain=checkpoint_chain, fork=independent_branch, compact=compact_checkpoint,
-                 competing=competing_writers, checksum=corrupt_delta)
+                 competing=competing_writers, checksum=corrupt_delta,
+                 sparse_update=sparse_update, sparse_resume=sparse_resume, sparse_dormant=sparse_dormant,
+                 sparse_renumbering=sparse_renumbering, sparse_footprint=sparse_footprint)
 
 
 if __name__ == '__main__':

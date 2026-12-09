@@ -10,7 +10,19 @@ from .update import process_batch
 
 
 class TrainingRun:
-    def __init__(self, dataset, config=TrainingConfig()):
+    def __new__(cls, dataset, config=None):
+        # Sparse datasets transparently select the L1 proximal path so callers
+        # can keep using one public entry point for both representations.
+        from .sparse_data import is_sparse_dataset
+        if is_sparse_dataset(dataset):
+            from .sparse_config import SparseConfig
+            from .sparse_engine import SparseTrainingRun
+            return SparseTrainingRun(dataset, config if config is not None else SparseConfig())
+        return object.__new__(cls)
+
+    def __init__(self, dataset, config=None):
+        if config is None:
+            config = TrainingConfig()
         self.dataset, self.config = dataset, config
         self.state = TrainingState.initial(dataset.width + 1)
         self.random = seeded(config.seed)
@@ -36,4 +48,8 @@ class TrainingRun:
 
     @classmethod
     def resume(cls, dataset, config, document):
+        from .sparse_data import is_sparse_dataset
+        if is_sparse_dataset(dataset):
+            from .sparse_engine import SparseTrainingRun
+            return SparseTrainingRun.resume(dataset, config, document)
         return restore_run(cls(dataset, config), document)
